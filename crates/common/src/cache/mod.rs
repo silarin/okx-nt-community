@@ -16,6 +16,24 @@
 //! In-memory cache for market and execution data, with optional persistent backing.
 //!
 //! Provides methods to load, query, and update cached data such as instruments, orders, and prices.
+//!
+//! # Persistence policy
+//!
+//! Cache operations complete valid in-memory changes independently of optional persistence. All cache
+//! writes, including indexes, snapshots, component state, heartbeats, and purge deletions, log
+//! persistence failures at `ERROR` without propagating them or interrupting event and command
+//! processing. Validation and in-memory errors still propagate, including DeFi currency integrity
+//! errors reported by a backing database. The cache also propagates read, restoration, and explicit
+//! database flush errors returned by its backing.
+//!
+//! A successful cache call confirms the cache operation, not queue admission or durable storage.
+//! For queued backings, database writes can fail after the cache call returns. Both enqueue and
+//! downstream write failures are logged as persistence failures.
+//!
+//! The node or backtest `shutdown_on_error` setting requests a normal shutdown on Rust error logs
+//! emitted after the runtime starts, including persistence failures. It does not abort the process
+//! or roll back the current operation. Error-triggered shutdown handling is disabled before final
+//! component-state saves, which still follow this best-effort policy.
 
 pub mod config;
 pub mod database;
@@ -29,6 +47,7 @@ mod error;
 mod filter;
 mod index;
 mod position;
+mod purge;
 mod view;
 
 #[cfg(test)]
@@ -48,7 +67,9 @@ pub use api::CacheApi; // Re-export
 use bounded::BoundedVecDeque;
 use bytes::Bytes;
 pub use config::CacheConfig; // Re-export
-use database::{CacheDatabaseAdapter, CacheMap, register_loaded_currencies};
+use database::{
+    CacheDatabaseAdapter, CacheMap, POSITION_OMS_KEY_PREFIX, register_loaded_currencies,
+};
 pub use error::{
     ACCOUNT_NOT_FOUND, AccountLookupError, CURRENCY_NOT_FOUND, CurrencyLookupError,
     INSTRUMENT_NOT_FOUND, InstrumentLookupError, ORDER_BOOK_NOT_FOUND, ORDER_LIST_NOT_FOUND,
@@ -60,26 +81,26 @@ use filter::{FilterSources, intersect_pair_or_many};
 use index::CacheIndex;
 use indexmap::IndexMap;
 use nautilus_core::{
-    DurationNanos, SharedCell, UnixNanos,
+    SharedCell, UnixNanos,
     correctness::{
         check_key_not_in_map, check_predicate_false, check_slice_not_empty, check_valid_string_utf8,
     },
 };
 use nautilus_model::{
-    accounts::{Account, AccountAny},
+    accounts::AccountAny,
     data::{
-        Bar, BarType, FundingRateUpdate, GreeksData, IndexPriceUpdate, InstrumentClose,
-        InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
+        Bar, BarType, CustomData, DataType, FundingRateUpdate, GreeksData, IndexPriceUpdate,
+        InstrumentClose, InstrumentStatus, MarkPriceUpdate, QuoteTick, TradeTick, YieldCurve,
         option_chain::OptionGreeks,
     },
     enums::{
-        AggregationSource, ContingencyType, InstrumentClass, OmsType, OrderSide, PositionSide,
-        PriceType,
+        AggregationSource, ContingencyType, InstrumentClass, InstrumentCloseType, OmsType,
+        OrderSide, PositionSide, PriceType,
     },
     events::{AccountState, OrderEventAny, OrderFilled, PositionAdjusted},
     identifiers::{
         AccountId, ActorId, ClientId, ClientOrderId, ExecAlgorithmId, InstrumentId, OrderListId,
-        PositionId, StrategyId, Venue, VenueOrderId,
+        PositionId, StrategyId, TradeId, Venue, VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny, SyntheticInstrument},
     orderbook::{
@@ -87,20 +108,23 @@ use nautilus_model::{
         own::{OwnOrderBook, should_handle_own_book_order},
     },
     orders::{Order, OrderAny, OrderError, OrderList},
-    position::{Position, PositionReplayEvent},
+    position::{Position, PositionFillOutcome, PositionReplayEvent},
     types::{
-        Currency, Money, Price, Quantity,
+        Currency, ERROR_PRICE, Money, Price, Quantity,
         fixed::{FIXED_PRECISION, MAX_FLOAT_PRECISION, check_fixed_precision},
         price::PriceRaw,
     },
 };
 pub use position::CacheSnapshotRef;
 use position::PositionSnapshotFrame;
+use purge::PurgedOrders;
 pub use refs::{AccountRef, AccountRefMut, OrderRef, OrderRefMut, PositionRef, PositionRefMut};
 use rust_decimal::Decimal;
 use ustr::Ustr;
 pub use view::CacheView; // Re-export
 
+#[cfg(feature = "defi")]
+use crate::defi::cache::IntegrityError;
 use crate::xrate::{get_exchange_rate, get_exchange_rate_with_alternates};
 
 /// A common in-memory `Cache` for market and execution related data.
@@ -127,20 +151,24 @@ pub struct Cache {
     funding_rates: AHashMap<InstrumentId, BoundedVecDeque<FundingRateUpdate>>,
     instrument_statuses: AHashMap<InstrumentId, BoundedVecDeque<InstrumentStatus>>,
     bars: AHashMap<BarType, BoundedVecDeque<Bar>>,
+    custom_data: AHashMap<DataType, BoundedVecDeque<CustomData>>,
     greeks: AHashMap<InstrumentId, GreeksData>,
     option_greeks: AHashMap<InstrumentId, OptionGreeks>,
     yield_curves: AHashMap<String, YieldCurve>,
     external_order_claims: AHashMap<InstrumentId, StrategyId>,
     client_accounts: AHashMap<ClientId, AccountId>,
+    client_execution_settings: AHashMap<ClientId, (Venue, OmsType)>,
     client_routes: AHashMap<Venue, ClientId>,
     default_client_id: Option<ClientId>,
+    strategy_oms_types: AHashMap<StrategyId, OmsType>,
     external_data_clients: AHashSet<ClientId>,
     external_exec_clients: AHashSet<ClientId>,
     accounts: AHashMap<AccountId, SharedCell<AccountAny>>,
     orders: AHashMap<ClientOrderId, SharedCell<OrderAny>>,
     pending_order_executions: AHashMap<ClientOrderId, (InstrumentId, Option<StrategyId>)>,
-    orders_dispatched: AHashSet<ClientOrderId>,
     order_lists: AHashMap<OrderListId, OrderList>,
+    orders_dispatched: AHashSet<ClientOrderId>,
+    orders_purged: PurgedOrders,
     positions: AHashMap<PositionId, SharedCell<Position>>,
     position_snapshots: AHashMap<PositionId, Vec<PositionSnapshotFrame>>,
     position_snapshot_revisions: AHashMap<PositionId, u64>,
@@ -168,12 +196,15 @@ impl Debug for Cache {
             .field("instrument_statuses", &self.instrument_statuses)
             .field("instrument_closes", &self.instrument_closes)
             .field("bars", &self.bars)
+            .field("custom_data", &self.custom_data)
             .field("greeks", &self.greeks)
             .field("option_greeks", &self.option_greeks)
             .field("yield_curves", &self.yield_curves)
             .field("external_order_claims", &self.external_order_claims)
             .field("client_accounts", &self.client_accounts)
+            .field("client_execution_settings", &self.client_execution_settings)
             .field("client_routes", &self.client_routes)
+            .field("strategy_oms_types", &self.strategy_oms_types)
             .field("default_client_id", &self.default_client_id)
             .field("external_data_clients", &self.external_data_clients)
             .field("external_exec_clients", &self.external_exec_clients)
@@ -205,8 +236,11 @@ impl Cache {
         pending: bool,
     ) {
         if pending {
+            // EXTERNAL identifies an unclaimed venue order. Only a real strategy
+            // owner or a registered claim can narrow a managed-exit hold.
+            let owner = strategy_id.filter(|id| !id.is_external());
             self.pending_order_executions
-                .insert(id, (instrument_id, strategy_id));
+                .insert(id, (instrument_id, owner));
         } else {
             self.pending_order_executions.remove(&id);
         }
@@ -223,6 +257,11 @@ impl Cache {
         self.pending_order_executions
             .values()
             .any(|(instrument, owner)| {
+                // Resolve claims at use time so releasing a claim cannot leave a stale owner.
+                let owner = owner.or_else(|| {
+                    self.external_order_claim(instrument)
+                        .filter(|id| !id.is_external())
+                });
                 instrument_id.is_none_or(|id| id == *instrument)
                     && owner.map_or_else(
                         || {
@@ -303,20 +342,24 @@ impl Cache {
             funding_rates: AHashMap::new(),
             instrument_statuses: AHashMap::new(),
             bars: AHashMap::new(),
+            custom_data: AHashMap::new(),
             greeks: AHashMap::new(),
             option_greeks: AHashMap::new(),
             yield_curves: AHashMap::new(),
             external_order_claims: AHashMap::new(),
             client_accounts: AHashMap::new(),
+            client_execution_settings: AHashMap::new(),
             client_routes: AHashMap::new(),
             default_client_id: None,
+            strategy_oms_types: AHashMap::new(),
             external_data_clients: AHashSet::new(),
             external_exec_clients: AHashSet::new(),
             accounts: AHashMap::new(),
             orders: AHashMap::new(),
             pending_order_executions: AHashMap::new(),
-            orders_dispatched: AHashSet::new(),
             order_lists: AHashMap::new(),
+            orders_dispatched: AHashSet::new(),
+            orders_purged: PurgedOrders::default(),
             positions: AHashMap::new(),
             position_snapshots: AHashMap::new(),
             position_snapshot_revisions: AHashMap::new(),
@@ -373,7 +416,6 @@ impl Cache {
         instrument_ids: &[InstrumentId],
     ) -> anyhow::Result<()> {
         let mut requested = AHashSet::with_capacity(instrument_ids.len());
-
         for instrument_id in instrument_ids {
             if !requested.insert(*instrument_id) {
                 anyhow::bail!(
@@ -412,7 +454,6 @@ impl Cache {
         instrument_ids: &[InstrumentId],
     ) -> anyhow::Result<()> {
         let mut requested = AHashSet::with_capacity(instrument_ids.len());
-
         for instrument_id in instrument_ids {
             if !requested.insert(*instrument_id) {
                 anyhow::bail!(
@@ -445,6 +486,45 @@ impl Cache {
         self.client_accounts.get(client_id)
     }
 
+    /// Iterates over registered execution clients and their account IDs in arbitrary order.
+    pub fn client_accounts(&self) -> impl ExactSizeIterator<Item = (&ClientId, &AccountId)> {
+        self.client_accounts.iter()
+    }
+
+    /// Iterates over registered execution clients, their venues, and OMS types in arbitrary order.
+    pub fn client_execution_settings(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (ClientId, Venue, OmsType)> + '_ {
+        self.client_execution_settings
+            .iter()
+            .map(|(&client_id, &(venue, oms_type))| (client_id, venue, oms_type))
+    }
+
+    /// Iterates over strategy OMS overrides in arbitrary order.
+    pub fn strategy_oms_types(&self) -> impl ExactSizeIterator<Item = (&StrategyId, &OmsType)> {
+        self.strategy_oms_types.iter()
+    }
+
+    /// Returns the sole registered execution client for the account and optional venue.
+    #[must_use]
+    pub fn unique_client_id_for_account(
+        &self,
+        account_id: AccountId,
+        venue: Option<Venue>,
+    ) -> Option<ClientId> {
+        let mut clients = self.client_accounts.iter().filter(|(client_id, account)| {
+            **account == account_id
+                && venue.is_none_or(|venue| {
+                    self.client_execution_settings
+                        .get(client_id)
+                        .is_some_and(|(registered, _)| *registered == venue)
+                })
+        });
+
+        let (&client_id, _) = clients.next()?;
+        clients.next().is_none().then_some(client_id)
+    }
+
     /// Registers `account_id` as the account of the execution client `client_id`, replacing any
     /// previous registration for the client.
     ///
@@ -456,14 +536,90 @@ impl Cache {
     /// Removes the account registration of the execution client `client_id`.
     pub fn remove_client_account(&mut self, client_id: &ClientId) {
         self.client_accounts.remove(client_id);
+        self.client_execution_settings.remove(client_id);
+    }
+
+    /// Registers an execution client's venue and OMS type.
+    pub fn add_client_execution_settings(
+        &mut self,
+        client_id: ClientId,
+        venue: Venue,
+        oms_type: OmsType,
+    ) {
+        self.client_execution_settings
+            .insert(client_id, (venue, oms_type));
+    }
+
+    /// Sets the OMS override for a strategy. `Unspecified` clears the override.
+    pub fn set_strategy_oms_type(&mut self, strategy_id: StrategyId, oms_type: OmsType) {
+        if oms_type == OmsType::Unspecified {
+            self.strategy_oms_types.remove(&strategy_id);
+        } else {
+            self.strategy_oms_types.insert(strategy_id, oms_type);
+        }
+    }
+
+    /// Resolves the strategy's current OMS type for the supplied execution client.
+    ///
+    /// A strategy override takes precedence. Without an override or a registered client,
+    /// execution defaults to netting. EXTERNAL uses netting for clients with unspecified OMS.
+    #[must_use]
+    pub fn resolve_oms_type(
+        &self,
+        strategy_id: StrategyId,
+        client_id: Option<ClientId>,
+    ) -> OmsType {
+        self.resolve_oms_type_with_fallback(strategy_id, || {
+            client_id
+                .as_ref()
+                .and_then(|id| self.client_execution_settings.get(id))
+                .map_or(OmsType::Netting, |(_, oms_type)| *oms_type)
+        })
+    }
+
+    /// Resolves an OMS override before consulting the caller's fallback.
+    /// EXTERNAL uses netting when the fallback reports unspecified OMS.
+    #[must_use]
+    pub fn resolve_oms_type_with_fallback(
+        &self,
+        strategy_id: StrategyId,
+        fallback: impl FnOnce() -> OmsType,
+    ) -> OmsType {
+        let oms_type = self
+            .strategy_oms_types
+            .get(&strategy_id)
+            .copied()
+            .unwrap_or_else(fallback);
+
+        if oms_type == OmsType::Unspecified && strategy_id.is_external() {
+            OmsType::Netting
+        } else {
+            oms_type
+        }
     }
 
     /// Returns the execution client registered as the route for `venue`, else the default client.
     #[must_use]
     pub fn client_id_for_venue(&self, venue: &Venue) -> Option<&ClientId> {
-        self.client_routes
-            .get(venue)
+        self.client_route_for_venue(venue)
             .or(self.default_client_id.as_ref())
+    }
+
+    /// Returns the execution client registered as the route for `venue`, if one exists.
+    #[must_use]
+    pub fn client_route_for_venue(&self, venue: &Venue) -> Option<&ClientId> {
+        self.client_routes.get(venue)
+    }
+
+    /// Iterates over explicit venue routes in arbitrary order.
+    pub fn client_routes(&self) -> impl ExactSizeIterator<Item = (&Venue, &ClientId)> {
+        self.client_routes.iter()
+    }
+
+    /// Returns the fallback execution client for venues without an explicit route.
+    #[must_use]
+    pub const fn default_client_id(&self) -> Option<ClientId> {
+        self.default_client_id
     }
 
     /// Registers the execution client `client_id` as the route for commands on `venue`, replacing
@@ -483,7 +639,6 @@ impl Cache {
     /// Removes the venue routes and default route of the execution client `client_id`.
     pub fn remove_client_routes(&mut self, client_id: &ClientId) {
         self.client_routes.retain(|_, routed| routed != client_id);
-
         if self.default_client_id.as_ref() == Some(client_id) {
             self.default_client_id = None;
         }
@@ -502,6 +657,11 @@ impl Cache {
         !self.external_data_clients.is_empty()
     }
 
+    /// Iterates over external data client IDs in arbitrary order.
+    pub fn external_data_client_ids(&self) -> impl ExactSizeIterator<Item = &ClientId> {
+        self.external_data_clients.iter()
+    }
+
     /// Registers `client_id` as an external data client.
     ///
     /// Registrations survive [`Self::clear_index`] and [`Self::reset`].
@@ -514,6 +674,11 @@ impl Cache {
     #[must_use]
     pub fn is_external_exec_client(&self, client_id: &ClientId) -> bool {
         self.external_exec_clients.contains(client_id)
+    }
+
+    /// Iterates over external execution client IDs in arbitrary order.
+    pub fn external_exec_client_ids(&self) -> impl ExactSizeIterator<Item = &ClientId> {
+        self.external_exec_clients.iter()
     }
 
     /// Registers `client_id` as an external execution client.
@@ -529,6 +694,7 @@ impl Cache {
     pub fn set_database(&mut self, database: Box<dyn CacheDatabaseAdapter>) {
         let type_name = std::any::type_name_of_val(&*database);
         log::info!("Cache database adapter set: {type_name}");
+        self.orders_purged.clear();
         self.database = Some(database);
     }
 
@@ -562,9 +728,29 @@ impl Cache {
     /// Returns an error if loading cache data fails or a loaded yield curve fails
     /// [`YieldCurve::validate`].
     pub async fn cache_all(&mut self) -> anyhow::Result<()> {
-        let mut cache_map = match &self.database {
-            Some(db) => db.load_all().await?,
-            None => CacheMap::default(),
+        self.cache_all_inner(false).await
+    }
+
+    /// Reloads general and core cache data, clearing existing indexes after the reads succeed.
+    ///
+    /// Call [`Self::build_index`] to rebuild the entity indexes after a successful reload.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any read or cache data validation fails.
+    pub async fn reload(&mut self) -> anyhow::Result<()> {
+        self.cache_all_inner(true).await
+    }
+
+    async fn cache_all_inner(&mut self, reload_general: bool) -> anyhow::Result<()> {
+        let (general, mut cache_map, order_indexes) = match &self.database {
+            Some(db) => {
+                let (general, cache_map) = db.load_for_recovery(false).await?;
+                let order_indexes = db.load_order_indexes().await?;
+
+                (general, cache_map, Some(order_indexes))
+            }
+            None => (AHashMap::new(), CacheMap::default(), None),
         };
 
         for curve in cache_map.yield_curves.values() {
@@ -574,6 +760,17 @@ impl Cache {
         // An adapter registers the loaded currencies before decoding their dependents; repeating
         // it here keeps the cached map consistent with the registry whatever the adapter did.
         register_loaded_currencies(&mut cache_map.currencies)?;
+
+        if reload_general {
+            self.clear_index();
+            self.general = general;
+        } else if self.database.is_some() {
+            self.replace_position_oms(general);
+        }
+
+        #[cfg(feature = "defi")]
+        self.defi.restore_currencies(&cache_map.currencies);
+
         self.currencies = cache_map.currencies;
         self.instruments = cache_map.instruments;
         self.instrument_closes = cache_map.instrument_closes;
@@ -590,19 +787,16 @@ impl Cache {
             .into_iter()
             .map(|(id, order)| (id, SharedCell::new(order)))
             .collect();
-        self.positions = cache_map
-            .positions
-            .into_iter()
-            .map(|(id, position)| (id, SharedCell::new(position)))
-            .collect();
 
-        if let Some(db) = &self.database {
-            let order_position = db.load_index_order_position()?;
-            self.index.order_position = self.sanitize_order_position_index(order_position);
-            self.index.order_client = db.load_index_order_client()?;
+        self.orders_purged.clear();
+        self.restore_positions(cache_map.positions);
+
+        if let Some(order_indexes) = order_indexes {
+            self.index.order_position =
+                self.sanitize_order_position_index(order_indexes.order_position);
+            self.index.order_client = order_indexes.order_client;
         }
 
-        self.cache_position_oms()?;
         self.assign_position_ids_to_contingencies();
         Ok(())
     }
@@ -613,12 +807,16 @@ impl Cache {
     ///
     /// Returns an error if loading currencies cache fails.
     pub async fn cache_currencies(&mut self) -> anyhow::Result<()> {
-        self.currencies = match &mut self.database {
+        let mut currencies = match &mut self.database {
             Some(db) => db.load_currencies().await?,
             None => AHashMap::new(),
         };
 
-        register_loaded_currencies(&mut self.currencies)?;
+        register_loaded_currencies(&mut currencies)?;
+        #[cfg(feature = "defi")]
+        self.defi.restore_currencies(&currencies);
+
+        self.currencies = currencies;
 
         log::info!("Cached {} currencies from database", self.currencies.len());
         Ok(())
@@ -696,6 +894,8 @@ impl Cache {
             None => AHashMap::new(),
         };
 
+        self.orders_purged.clear();
+
         if let Some(db) = &self.database {
             let order_position = db.load_index_order_position()?;
             self.index.order_position = self.sanitize_order_position_index(order_position);
@@ -715,7 +915,6 @@ impl Cache {
         let original_len = order_position.len();
         order_position.retain(|client_order_id, _| self.orders.contains_key(client_order_id));
         let removed = original_len - order_position.len();
-
         if removed > 0 {
             log::warn!(
                 "Filtered {removed} stale order-position index entries without backing orders during cache load"
@@ -725,53 +924,56 @@ impl Cache {
         order_position
     }
 
-    /// Clears and reloads the position cache from the database.
+    /// Clears and reloads positions and their OMS metadata from the database.
     ///
     /// # Errors
     ///
-    /// Returns an error if loading positions cache fails.
+    /// Returns an error if loading positions or their OMS metadata fails.
     pub async fn cache_positions(&mut self) -> anyhow::Result<()> {
-        self.positions = match &mut self.database {
-            Some(db) => db
-                .load_positions()
-                .await?
-                .into_iter()
-                .map(|(id, position)| (id, SharedCell::new(position)))
-                .collect(),
+        let positions = match &self.database {
+            Some(db) => {
+                let (general, cache_map) = db.load_for_recovery(true).await?;
+                self.replace_position_oms(general);
+                cache_map.positions
+            }
             None => AHashMap::new(),
         };
 
-        self.cache_position_oms()?;
+        self.restore_positions(positions);
+        self.assign_position_ids_to_contingencies();
         log::info!("Cached {} positions from database", self.general.len());
         Ok(())
     }
 
-    fn cache_position_oms(&mut self) -> anyhow::Result<()> {
-        let persisted = match &self.database {
-            Some(database) => database.load()?,
-            None => self.general.clone(),
-        };
+    fn restore_positions(&mut self, positions: AHashMap<PositionId, Position>) {
+        self.index.position_pnl_bounds.clear();
+        self.positions = positions
+            .into_iter()
+            .map(|(id, position)| (id, SharedCell::new(position)))
+            .collect();
+        self.index_position_oms();
+    }
 
+    fn replace_position_oms(&mut self, persisted: AHashMap<String, Bytes>) {
         self.general
             .retain(|key, _| !key.starts_with(POSITION_OMS_KEY_PREFIX));
 
-        for (key, value) in persisted {
-            if !key.starts_with(POSITION_OMS_KEY_PREFIX) {
-                continue;
-            }
-            self.general.insert(key, value);
-        }
-
-        self.index_position_oms();
-        Ok(())
+        self.general.extend(
+            persisted
+                .into_iter()
+                .filter(|(key, _)| key.starts_with(POSITION_OMS_KEY_PREFIX)),
+        );
     }
 
     /// Rebuilds entity-derived indexes from cached accounts, orders, and positions.
     ///
-    /// Retains venue-order-ID aliases, order-position and order-client mappings, and local
-    /// pending-cancel state only for cached orders. Rebuilding can update mappings from order
-    /// state. Position OMS entries are rebuilt from the general cache.
-    /// Reverse venue-order-ID lookups include historical IDs; forward lookups use the current ID.
+    /// - Retains venue order ID aliases, order-position and order-client mappings, and local
+    ///   pending-cancel state only for cached orders.
+    /// - Updates order-position mappings from order state when the referenced position is cached.
+    /// - Drops filled-order mappings to missing positions when no cached target can be recovered.
+    /// - Rebuilds position OMS entries from the general cache.
+    ///
+    /// Reverse venue order ID lookups include historical IDs. Forward lookups use the current ID.
     /// To discard independently maintained index state, call [`Self::clear_index`] before
     /// reloading entities.
     pub fn build_index(&mut self) {
@@ -794,27 +996,22 @@ impl Cache {
             .orders_pending_cancel
             .retain(|client_order_id| self.orders.contains_key(client_order_id));
 
-        // Index accounts
         for account_id in self.accounts.keys() {
             self.index.add_venue_account(*account_id);
         }
 
-        // Index orders
         for (client_order_id, order_cell) in &self.orders {
             let order = order_cell.borrow();
             let instrument_id = order.instrument_id();
             let venue = instrument_id.venue;
             let strategy_id = order.strategy_id();
 
-            // 1: Build index.venue_orders -> {Venue, {ClientOrderId}}
             self.index
                 .venue_orders
                 .entry(venue)
                 .or_default()
                 .insert(*client_order_id);
 
-            // 2: Build index.venue_order_ids -> {VenueOrderId, ClientOrderId}
-            //    and index.client_order_ids -> {ClientOrderId, VenueOrderId}
             for venue_order_id in order.venue_order_ids() {
                 self.index
                     .venue_order_ids
@@ -827,33 +1024,22 @@ impl Cache {
                     .insert(*client_order_id, venue_order_id);
             }
 
-            // 3: Build index.order_position -> {ClientOrderId, PositionId}
-            self.index.order_position.extend(
-                order
-                    .position_id()
-                    .map(|position_id| (*client_order_id, position_id)),
-            );
-
-            // 4: Build index.order_strategy -> {ClientOrderId, StrategyId}
             self.index
                 .order_strategy
                 .insert(*client_order_id, strategy_id);
 
-            // 5: Build index.instrument_orders -> {InstrumentId, {ClientOrderId}}
             self.index
                 .instrument_orders
                 .entry(instrument_id)
                 .or_default()
                 .insert(*client_order_id);
 
-            // 6: Build index.strategy_orders -> {StrategyId, {ClientOrderId}}
             self.index
                 .strategy_orders
                 .entry(strategy_id)
                 .or_default()
                 .insert(*client_order_id);
 
-            // 7: Build index.account_orders -> {AccountId, {ClientOrderId}}
             if let Some(account_id) = order.account_id() {
                 self.index
                     .account_orders
@@ -862,7 +1048,6 @@ impl Cache {
                     .insert(*client_order_id);
             }
 
-            // 8: Build index.exec_algorithm_orders -> {ExecAlgorithmId, {ClientOrderId}}
             if let Some(exec_algorithm_id) = order.exec_algorithm_id() {
                 self.index
                     .exec_algorithm_orders
@@ -872,7 +1057,6 @@ impl Cache {
                 self.index.exec_algorithms.insert(exec_algorithm_id);
             }
 
-            // 9: Build index.exec_spawn_orders -> {ClientOrderId, {ClientOrderId}}
             if let Some(exec_spawn_id) = order.exec_spawn_id() {
                 self.index
                     .exec_spawn_orders
@@ -881,58 +1065,29 @@ impl Cache {
                     .insert(*client_order_id);
             }
 
-            // 10: Build index.orders -> {ClientOrderId}
             self.index.orders.insert(*client_order_id);
 
-            // 11: Build index.orders_active_local -> {ClientOrderId}
-            if order.is_active_local() {
-                self.index.orders_active_local.insert(*client_order_id);
-            }
+            Self::index_order_status(&mut self.index, &order);
 
-            // 12: Build index.orders_open -> {ClientOrderId}
-            if order.is_open() {
-                self.index.orders_open.insert(*client_order_id);
-            }
-
-            // 13: Build index.orders_closed -> {ClientOrderId}
-            if order.is_closed() {
-                self.index.orders_closed.insert(*client_order_id);
-            }
-
-            // 14: Build index.orders_emulated -> {ClientOrderId}
-            if order.emulation_trigger().is_some() && !order.is_closed() {
-                self.index.orders_emulated.insert(*client_order_id);
-            }
-
-            // 15: Build index.orders_inflight -> {ClientOrderId}
-            if order.is_inflight() {
-                self.index.orders_inflight.insert(*client_order_id);
-            }
-
-            // 16: Build index.strategies -> {StrategyId}
             self.index.strategies.insert(strategy_id);
         }
 
-        // Index positions
         for (position_id, position_cell) in &self.positions {
             let position = position_cell.borrow();
             let instrument_id = position.instrument_id;
             let venue = instrument_id.venue;
             let strategy_id = position.strategy_id;
 
-            // 1: Build index.venue_positions -> {Venue, {PositionId}}
             self.index
                 .venue_positions
                 .entry(venue)
                 .or_default()
                 .insert(*position_id);
 
-            // 2: Build index.position_strategy -> {PositionId, StrategyId}
             self.index
                 .position_strategy
                 .insert(*position_id, strategy_id);
 
-            // 3: Build index.position_orders -> {PositionId, {ClientOrderId}}
             let position_orders = self.index.position_orders.entry(*position_id).or_default();
             position_orders.extend(
                 position
@@ -941,7 +1096,6 @@ impl Cache {
                     .filter(|client_order_id| self.orders.contains_key(client_order_id)),
             );
 
-            // 4: Build index.instrument_positions -> {InstrumentId, {PositionId}}
             self.index
                 .instrument_positions
                 .entry(instrument_id)
@@ -952,7 +1106,6 @@ impl Cache {
                 .entry(instrument_id)
                 .or_default();
 
-            // 5: Build index.strategy_positions -> {StrategyId, {PositionId}}
             self.index
                 .strategy_positions
                 .entry(strategy_id)
@@ -960,35 +1113,118 @@ impl Cache {
                 .insert(*position_id);
             self.index.strategy_orders.entry(strategy_id).or_default();
 
-            // 6: Build index.account_positions -> {AccountId, {PositionId}}
             self.index
                 .account_positions
                 .entry(position.account_id)
                 .or_default()
                 .insert(*position_id);
 
-            // 7: Build index.positions -> {PositionId}
             self.index.positions.insert(*position_id);
-
-            // 8: Build index.positions_open -> {PositionId}
             if position.is_open() {
                 self.index.positions_open.insert(*position_id);
             }
 
-            // 9: Build index.positions_closed -> {PositionId}
             if position.is_closed() {
                 self.index.positions_closed.insert(*position_id);
             }
 
-            // 10: Build index.strategies -> {StrategyId}
             self.index.strategies.insert(strategy_id);
         }
 
         self.index_position_oms();
+        self.index_position_order_links();
+    }
+
+    fn index_position_order_links(&mut self) {
         let client_order_ids: Vec<_> = self.orders.keys().copied().collect();
         for client_order_id in client_order_ids {
-            self.reindex_hedging_position(client_order_id);
+            self.rebuild_order_position_link(client_order_id);
         }
+
+        // Include linked orders independently of the position's fill history
+        for (client_order_id, position_id) in &self.index.order_position {
+            self.index
+                .position_orders
+                .entry(*position_id)
+                .or_default()
+                .insert(*client_order_id);
+        }
+    }
+
+    fn rebuild_order_position_link(&mut self, client_order_id: ClientOrderId) {
+        let (snapshot_position_id, has_filled) =
+            self.order_ref(&client_order_id)
+                .map_or((None, false), |order| {
+                    (
+                        self.snapshot_order_position_id(&order),
+                        Self::order_has_filled(&order),
+                    )
+                });
+
+        match self.recover_hedging_position_link(client_order_id) {
+            Ok(HedgingPositionLink::ProvenRoute { current, .. }) => {
+                self.index_hedging_destination(client_order_id, current);
+            }
+            Ok(HedgingPositionLink::RetainIndexedLink) => {}
+            Ok(HedgingPositionLink::NoFlip) => {
+                if let Some(position_id) = snapshot_position_id {
+                    self.index
+                        .order_position
+                        .insert(client_order_id, position_id);
+                } else if has_filled
+                    && self
+                        .index
+                        .order_position
+                        .get(&client_order_id)
+                        .is_some_and(|id| !self.positions.contains_key(id))
+                {
+                    self.index.order_position.remove(&client_order_id);
+                }
+            }
+            Err(e) => self.clear_invalid_hedging_position_link(client_order_id, &e),
+        }
+    }
+
+    fn order_has_filled(order: &OrderAny) -> bool {
+        order.last_trade_id().is_some() || order.voided_qty().non_zero()
+    }
+
+    fn snapshot_order_position_id(&self, order: &OrderAny) -> Option<PositionId> {
+        let position_id = order.position_id()?;
+        (self.positions.contains_key(&position_id)
+            && !self.snapshot_position_conflicts(order, position_id))
+        .then_some(position_id)
+    }
+
+    fn snapshot_position_conflicts(&self, order: &OrderAny, position_id: PositionId) -> bool {
+        let client_order_id = order.client_order_id();
+
+        let Some(account_id) = order.account_id() else {
+            return false;
+        };
+
+        if !order.strategy_id().is_external()
+            || self.index.order_position.get(&client_order_id) == Some(&position_id)
+        {
+            return false;
+        }
+
+        let instrument_id = order.instrument_id();
+        if position_id != legacy_external_netting_position_id(instrument_id)
+            && position_id != external_netting_position_id(instrument_id, account_id)
+        {
+            return false;
+        }
+
+        self.position_ref(&position_id).is_none_or(|position| {
+            position.account_id != account_id
+                || position.instrument_id != instrument_id
+                || (!self.matches_external_netting_position(&position, instrument_id, account_id)
+                    && !position
+                        .events
+                        .iter()
+                        .any(|fill| fill.client_order_id == client_order_id))
+        })
     }
 
     fn index_position_oms(&mut self) {
@@ -998,7 +1234,11 @@ impl Cache {
             let Some(position_id) = key.strip_prefix(POSITION_OMS_KEY_PREFIX) else {
                 continue;
             };
-            let position_id = PositionId::new(position_id);
+
+            let Ok(position_id) = PositionId::new_checked(position_id) else {
+                continue;
+            };
+
             if !self.positions.contains_key(&position_id) {
                 continue;
             }
@@ -1014,7 +1254,11 @@ impl Cache {
         }
 
         for position in self.positions.values().map(|cell| cell.borrow()) {
-            if !self.index.position_oms.contains_key(&position.id)
+            let infer_oms = self.index.position_oms.get(&position.id).is_none_or(|oms| {
+                *oms == OmsType::Unspecified && position.strategy_id.is_external()
+            });
+
+            if infer_oms
                 && resolve_position_oms(&position, OmsType::Unspecified) == OmsType::Netting
             {
                 self.index
@@ -1028,6 +1272,12 @@ impl Cache {
     #[must_use]
     pub const fn has_backing(&self) -> bool {
         self.database.is_some()
+    }
+
+    /// Returns the effective cache configuration.
+    #[must_use]
+    pub const fn config(&self) -> &CacheConfig {
+        &self.config
     }
 
     /// Loads an instrument from memory, falling back to the database and caching the result.
@@ -1087,12 +1337,17 @@ impl Cache {
 
     /// Deletes persisted actor state. Does nothing without a database.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if deleting the state fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn delete_actor(&self, actor_id: &ActorId) -> anyhow::Result<()> {
         if let Some(database) = &self.database {
-            database.delete_actor(actor_id)?;
+            handle_persistence_result(
+                format_args!("delete actor state {actor_id}"),
+                database.delete_actor(actor_id),
+            )?;
         }
 
         Ok(())
@@ -1100,12 +1355,17 @@ impl Cache {
 
     /// Deletes persisted strategy state. Does nothing without a database.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if deleting the state fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn delete_strategy(&self, strategy_id: &StrategyId) -> anyhow::Result<()> {
         if let Some(database) = &self.database {
-            database.delete_strategy(strategy_id)?;
+            handle_persistence_result(
+                format_args!("delete strategy state {strategy_id}"),
+                database.delete_strategy(strategy_id),
+            )?;
         }
 
         Ok(())
@@ -1113,12 +1373,17 @@ impl Cache {
 
     /// Persists the heartbeat timestamp. Does nothing without a database.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the timestamp fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn heartbeat(&self, timestamp: UnixNanos) -> anyhow::Result<()> {
         if let Some(database) = &self.database {
-            database.heartbeat(timestamp)?;
+            handle_persistence_result(
+                format_args!("persist heartbeat {timestamp}"),
+                database.heartbeat(timestamp),
+            )?;
         }
 
         Ok(())
@@ -1162,33 +1427,45 @@ impl Cache {
 
     /// Persists actor state when the cache has a backing database.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if updating actor state fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn update_actor_state(
         &self,
         actor_id: &ActorId,
         state: &IndexMap<String, Vec<u8>>,
     ) -> anyhow::Result<()> {
         if let Some(database) = &self.database {
-            database.update_actor(actor_id, &Self::encode_component_state(state))?;
+            handle_persistence_result(
+                format_args!("persist actor state {actor_id}"),
+                database.update_actor(actor_id, &Self::encode_component_state(state)),
+            )?;
         }
+
         Ok(())
     }
 
     /// Persists strategy state when the cache has a backing database.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if updating strategy state fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn update_strategy_state(
         &self,
         strategy_id: &StrategyId,
         state: &IndexMap<String, Vec<u8>>,
     ) -> anyhow::Result<()> {
         if let Some(database) = &self.database {
-            database.update_strategy(strategy_id, &Self::encode_component_state(state))?;
+            handle_persistence_result(
+                format_args!("persist strategy state {strategy_id}"),
+                database.update_strategy(strategy_id, &Self::encode_component_state(state)),
+            )?;
         }
+
         Ok(())
     }
 
@@ -1209,22 +1486,98 @@ impl Cache {
     // Calculate the unrealized profit and loss (PnL) for `position`.
     #[must_use]
     pub fn calculate_unrealized_pnl(&self, position: &Position) -> Option<Money> {
-        let Some(quote) = self.quote(&position.instrument_id) else {
-            log::warn!(
-                "Cannot calculate unrealized PnL for {}, no quotes for {}",
-                position.id,
-                position.instrument_id
-            );
-            return None;
+        let instrument_id = &position.instrument_id;
+        let price_type = match position.side {
+            PositionSide::Long => PriceType::Bid,
+            PositionSide::Short => PriceType::Ask,
+            PositionSide::Flat => return Some(Money::zero(position.settlement_currency)),
         };
 
-        // Use exit price for mark-to-market: longs exit at bid, shorts exit at ask
-        let last = match position.side {
-            PositionSide::Flat => {
-                return Some(Money::zero(position.settlement_currency));
+        let allows_negative_price = self
+            .instrument(instrument_id)
+            .map(Instrument::allows_negative_price)
+            .or(position.allows_negative_price);
+
+        let allows_non_positive = |default| {
+            !position
+                .instrument_class
+                .divides_notional_by_price(position.is_inverse)
+                && allows_negative_price.unwrap_or(default)
+        };
+
+        let is_valid = |price: &Price, non_positive_allowed| {
+            !price.is_undefined()
+                && !price.is_error()
+                && price.precision != ERROR_PRICE.precision
+                && (price.as_decimal() > Decimal::ZERO || non_positive_allowed)
+        };
+
+        let fallback_is_valid = |price: &Price| {
+            is_valid(
+                price,
+                allows_non_positive(position.instrument_class.allows_negative_price()),
+            )
+        };
+
+        let quote_price = || {
+            self.quote(instrument_id).and_then(|quote| {
+                let (price, size) = match price_type {
+                    PriceType::Bid => (quote.bid_price, quote.bid_size),
+                    _ => (quote.ask_price, quote.ask_size),
+                };
+
+                // Older positions lack the instrument policy, so retain their quote valuation
+                (is_valid(&price, allows_non_positive(true))
+                    && (price.as_decimal() > Decimal::ZERO || size.is_positive()))
+                .then_some(price)
+            })
+        };
+
+        // Bars closing together rank in the fallback order above, then mid, then the opposite quote
+        // side, then by bar type, so the choice never depends on cache iteration order.
+        let bar_rank = |bar: &Bar| {
+            let bar_price_type = bar.bar_type.spec().price_type;
+            if bar_price_type == price_type {
+                0
+            } else {
+                match bar_price_type {
+                    PriceType::Mark => 1,
+                    PriceType::Last => 2,
+                    PriceType::Mid => 3,
+                    PriceType::Bid | PriceType::Ask => 4,
+                }
             }
-            PositionSide::Long => quote.bid_price,
-            PositionSide::Short => quote.ask_price,
+        };
+
+        // In a backtest `ts_init` is the bar close for open- and close-stamped bars alike
+        let bar_close = || {
+            self.bars
+                .iter()
+                .filter(|(bar_type, _)| bar_type.instrument_id() == *instrument_id)
+                .filter_map(|(_, bars)| bars.front())
+                .filter(|bar| fallback_is_valid(&bar.close))
+                .min_by_key(|bar| (Reverse(bar.ts_init), bar_rank(bar), bar.bar_type))
+                .map(|bar| bar.close)
+        };
+
+        // Use exit price for mark-to-market: longs exit at bid, shorts exit at ask.
+        // When quotes are unavailable, fall back across mark prices, trade ticks, and bars.
+        let Some(last) = quote_price()
+            .or_else(|| {
+                self.price(instrument_id, PriceType::Mark)
+                    .filter(fallback_is_valid)
+            })
+            .or_else(|| {
+                self.price(instrument_id, PriceType::Last)
+                    .filter(fallback_is_valid)
+            })
+            .or_else(bar_close)
+        else {
+            log::warn!(
+                "Cannot calculate unrealized PnL for {}, no quotes, mark prices, trades, or bars for {instrument_id}",
+                position.id,
+            );
+            return None;
         };
 
         position
@@ -1246,7 +1599,6 @@ impl Cache {
     #[must_use]
     pub fn check_integrity(&mut self) -> bool {
         let mut error_count = 0;
-        let failure = "Integrity failure";
 
         // Get current timestamp in microseconds
         let timestamp_us = SystemTime::now()
@@ -1265,7 +1617,7 @@ impl Cache {
                 .is_some_and(|account_ids| account_ids.contains(account_id))
             {
                 log::error!(
-                    "{failure} in accounts: {account_id} not found in `self.index.venue_accounts`",
+                    "{INTEGRITY_FAILURE} in accounts: {account_id} not found in `self.index.venue_accounts`",
                 );
                 error_count += 1;
             }
@@ -1276,21 +1628,21 @@ impl Cache {
 
             if !self.index.order_strategy.contains_key(client_order_id) {
                 log::error!(
-                    "{failure} in orders: {client_order_id} not found in `self.index.order_strategy`"
+                    "{INTEGRITY_FAILURE} in orders: {client_order_id} not found in `self.index.order_strategy`"
                 );
                 error_count += 1;
             }
 
             if !self.index.orders.contains(client_order_id) {
                 log::error!(
-                    "{failure} in orders: {client_order_id} not found in `self.index.orders`",
+                    "{INTEGRITY_FAILURE} in orders: {client_order_id} not found in `self.index.orders`",
                 );
                 error_count += 1;
             }
 
             if order.is_inflight() && !self.index.orders_inflight.contains(client_order_id) {
                 log::error!(
-                    "{failure} in orders: {client_order_id} not found in `self.index.orders_inflight`",
+                    "{INTEGRITY_FAILURE} in orders: {client_order_id} not found in `self.index.orders_inflight`",
                 );
                 error_count += 1;
             }
@@ -1298,21 +1650,21 @@ impl Cache {
             if order.is_active_local() && !self.index.orders_active_local.contains(client_order_id)
             {
                 log::error!(
-                    "{failure} in orders: {client_order_id} not found in `self.index.orders_active_local`",
+                    "{INTEGRITY_FAILURE} in orders: {client_order_id} not found in `self.index.orders_active_local`",
                 );
                 error_count += 1;
             }
 
             if order.is_open() && !self.index.orders_open.contains(client_order_id) {
                 log::error!(
-                    "{failure} in orders: {client_order_id} not found in `self.index.orders_open`",
+                    "{INTEGRITY_FAILURE} in orders: {client_order_id} not found in `self.index.orders_open`",
                 );
                 error_count += 1;
             }
 
             if order.is_closed() && !self.index.orders_closed.contains(client_order_id) {
                 log::error!(
-                    "{failure} in orders: {client_order_id} not found in `self.index.orders_closed`",
+                    "{INTEGRITY_FAILURE} in orders: {client_order_id} not found in `self.index.orders_closed`",
                 );
                 error_count += 1;
             }
@@ -1324,7 +1676,7 @@ impl Cache {
                     .contains_key(&exec_algorithm_id)
                 {
                     log::error!(
-                        "{failure} in orders: {client_order_id} not found in `self.index.exec_algorithm_orders`",
+                        "{INTEGRITY_FAILURE} in orders: {client_order_id} not found in `self.index.exec_algorithm_orders`",
                     );
                     error_count += 1;
                 }
@@ -1333,7 +1685,7 @@ impl Cache {
                     && !self.index.exec_spawn_orders.contains_key(client_order_id)
                 {
                     log::error!(
-                        "{failure} in orders: {client_order_id} not found in `self.index.exec_spawn_orders`",
+                        "{INTEGRITY_FAILURE} in orders: {client_order_id} not found in `self.index.exec_spawn_orders`",
                     );
                     error_count += 1;
                 }
@@ -1345,249 +1697,179 @@ impl Cache {
 
             if !self.index.position_strategy.contains_key(position_id) {
                 log::error!(
-                    "{failure} in positions: {position_id} not found in `self.index.position_strategy`",
+                    "{INTEGRITY_FAILURE} in positions: {position_id} not found in `self.index.position_strategy`",
                 );
                 error_count += 1;
             }
 
             if !self.index.position_orders.contains_key(position_id) {
                 log::error!(
-                    "{failure} in positions: {position_id} not found in `self.index.position_orders`",
+                    "{INTEGRITY_FAILURE} in positions: {position_id} not found in `self.index.position_orders`",
                 );
                 error_count += 1;
             }
 
             if !self.index.positions.contains(position_id) {
                 log::error!(
-                    "{failure} in positions: {position_id} not found in `self.index.positions`",
+                    "{INTEGRITY_FAILURE} in positions: {position_id} not found in `self.index.positions`",
                 );
                 error_count += 1;
             }
 
             if position.is_open() && !self.index.positions_open.contains(position_id) {
                 log::error!(
-                    "{failure} in positions: {position_id} not found in `self.index.positions_open`",
+                    "{INTEGRITY_FAILURE} in positions: {position_id} not found in `self.index.positions_open`",
                 );
                 error_count += 1;
             }
 
             if position.is_closed() && !self.index.positions_closed.contains(position_id) {
                 log::error!(
-                    "{failure} in positions: {position_id} not found in `self.index.positions_closed`",
+                    "{INTEGRITY_FAILURE} in positions: {position_id} not found in `self.index.positions_closed`",
                 );
                 error_count += 1;
             }
         }
 
         // Check indexes
-        for account_id in self.index.venue_accounts.values().flatten() {
-            if !self.accounts.contains_key(account_id) {
-                log::error!(
-                    "{failure} in `index.venue_accounts`: {account_id} not found in `self.accounts`",
-                );
-                error_count += 1;
-            }
-        }
+        let order_cached =
+            |client_order_id: &ClientOrderId| self.orders.contains_key(client_order_id);
+        let position_cached = |position_id: &PositionId| self.positions.contains_key(position_id);
 
-        for client_order_id in self.index.venue_order_ids.values() {
-            if !self.orders.contains_key(client_order_id) {
-                log::error!(
-                    "{failure} in `index.venue_order_ids`: {client_order_id} not found in `self.orders`",
-                );
-                error_count += 1;
-            }
-        }
+        let position_cached_or_assigned = |position_id: &PositionId| {
+            position_cached(position_id)
+                || self
+                    .index
+                    .position_orders
+                    .get(position_id)
+                    .is_some_and(|orders| {
+                        orders.iter().any(|order_id| {
+                            self.index.order_position.get(order_id) == Some(position_id)
+                                && self
+                                    .order_ref(order_id)
+                                    .is_some_and(|order| !Self::order_has_filled(&order))
+                        })
+                    })
+        };
 
-        for client_order_id in self.index.client_order_ids.keys() {
-            if !self.orders.contains_key(client_order_id) {
-                log::error!(
-                    "{failure} in `index.client_order_ids`: {client_order_id} not found in `self.orders`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for client_order_id in self.index.order_position.keys() {
-            if !self.orders.contains_key(client_order_id) {
-                log::error!(
-                    "{failure} in `index.order_position`: {client_order_id} not found in `self.orders`",
-                );
-                error_count += 1;
-            }
-        }
-
-        // Check indexes
-        for client_order_id in self.index.order_strategy.keys() {
-            if !self.orders.contains_key(client_order_id) {
-                log::error!(
-                    "{failure} in `index.order_strategy`: {client_order_id} not found in `self.orders`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for position_id in self.index.position_strategy.keys() {
-            if !self.positions.contains_key(position_id) {
-                log::error!(
-                    "{failure} in `index.position_strategy`: {position_id} not found in `self.positions`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for position_id in self.index.position_orders.keys() {
-            if !self.positions.contains_key(position_id) {
-                log::error!(
-                    "{failure} in `index.position_orders`: {position_id} not found in `self.positions`",
-                );
-                error_count += 1;
-            }
-        }
+        error_count += Self::count_index_ids_missing(
+            "venue_accounts",
+            self.index.venue_accounts.values().flatten(),
+            "self.accounts",
+            |account_id| self.accounts.contains_key(account_id),
+        );
+        error_count += Self::count_index_ids_missing(
+            "venue_order_ids",
+            self.index.venue_order_ids.values(),
+            "self.orders",
+            order_cached,
+        );
+        error_count += Self::count_index_ids_missing(
+            "client_order_ids",
+            self.index.client_order_ids.keys(),
+            "self.orders",
+            order_cached,
+        );
+        error_count += Self::count_index_ids_missing(
+            "order_position",
+            self.index.order_position.keys(),
+            "self.orders",
+            order_cached,
+        );
+        error_count += Self::count_index_ids_missing(
+            "order_strategy",
+            self.index.order_strategy.keys(),
+            "self.orders",
+            order_cached,
+        );
+        error_count += Self::count_index_ids_missing(
+            "position_strategy",
+            self.index.position_strategy.keys(),
+            "self.positions",
+            position_cached_or_assigned,
+        );
+        error_count += Self::count_index_ids_missing(
+            "position_orders",
+            self.index.position_orders.keys(),
+            "self.positions",
+            position_cached_or_assigned,
+        );
 
         for (instrument_id, client_order_ids) in &self.index.instrument_orders {
             for client_order_id in client_order_ids {
                 if !self.orders.contains_key(client_order_id) {
                     log::error!(
-                        "{failure} in `index.instrument_orders`: {instrument_id} not found in `self.orders`",
+                        "{INTEGRITY_FAILURE} in `index.instrument_orders`: {instrument_id} not found in `self.orders`",
                     );
                     error_count += 1;
                 }
             }
         }
 
-        for instrument_id in self.index.instrument_positions.keys() {
-            if !self.index.instrument_orders.contains_key(instrument_id) {
-                log::error!(
-                    "{failure} in `index.instrument_positions`: {instrument_id} not found in `index.instrument_orders`",
-                );
-                error_count += 1;
-            }
+        error_count += Self::count_index_ids_missing(
+            "instrument_positions",
+            self.index.instrument_positions.keys(),
+            "index.instrument_orders",
+            |instrument_id| self.index.instrument_orders.contains_key(instrument_id),
+        );
+        error_count += Self::count_index_ids_missing(
+            "strategy_orders",
+            self.index.strategy_orders.values().flatten(),
+            "self.orders",
+            order_cached,
+        );
+        error_count += Self::count_index_ids_missing(
+            "strategy_positions",
+            self.index.strategy_positions.values().flatten(),
+            "self.positions",
+            position_cached_or_assigned,
+        );
+
+        for (index_name, client_order_ids) in [
+            ("orders", &self.index.orders),
+            ("orders_emulated", &self.index.orders_emulated),
+            ("orders_active_local", &self.index.orders_active_local),
+            ("orders_inflight", &self.index.orders_inflight),
+            ("orders_open", &self.index.orders_open),
+            ("orders_closed", &self.index.orders_closed),
+        ] {
+            error_count += Self::count_index_ids_missing(
+                index_name,
+                client_order_ids,
+                "self.orders",
+                order_cached,
+            );
         }
 
-        for client_order_ids in self.index.strategy_orders.values() {
-            for client_order_id in client_order_ids {
-                if !self.orders.contains_key(client_order_id) {
-                    log::error!(
-                        "{failure} in `index.strategy_orders`: {client_order_id} not found in `self.orders`",
-                    );
-                    error_count += 1;
-                }
-            }
+        for (index_name, position_ids) in [
+            ("positions", &self.index.positions),
+            ("positions_open", &self.index.positions_open),
+            ("positions_closed", &self.index.positions_closed),
+        ] {
+            error_count += Self::count_index_ids_missing(
+                index_name,
+                position_ids,
+                "self.positions",
+                position_cached,
+            );
         }
 
-        for position_ids in self.index.strategy_positions.values() {
-            for position_id in position_ids {
-                if !self.positions.contains_key(position_id) {
-                    log::error!(
-                        "{failure} in `index.strategy_positions`: {position_id} not found in `self.positions`",
-                    );
-                    error_count += 1;
-                }
-            }
-        }
-
-        for client_order_id in &self.index.orders {
-            if !self.orders.contains_key(client_order_id) {
-                log::error!(
-                    "{failure} in `index.orders`: {client_order_id} not found in `self.orders`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for client_order_id in &self.index.orders_emulated {
-            if !self.orders.contains_key(client_order_id) {
-                log::error!(
-                    "{failure} in `index.orders_emulated`: {client_order_id} not found in `self.orders`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for client_order_id in &self.index.orders_active_local {
-            if !self.orders.contains_key(client_order_id) {
-                log::error!(
-                    "{failure} in `index.orders_active_local`: {client_order_id} not found in `self.orders`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for client_order_id in &self.index.orders_inflight {
-            if !self.orders.contains_key(client_order_id) {
-                log::error!(
-                    "{failure} in `index.orders_inflight`: {client_order_id} not found in `self.orders`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for client_order_id in &self.index.orders_open {
-            if !self.orders.contains_key(client_order_id) {
-                log::error!(
-                    "{failure} in `index.orders_open`: {client_order_id} not found in `self.orders`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for client_order_id in &self.index.orders_closed {
-            if !self.orders.contains_key(client_order_id) {
-                log::error!(
-                    "{failure} in `index.orders_closed`: {client_order_id} not found in `self.orders`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for position_id in &self.index.positions {
-            if !self.positions.contains_key(position_id) {
-                log::error!(
-                    "{failure} in `index.positions`: {position_id} not found in `self.positions`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for position_id in &self.index.positions_open {
-            if !self.positions.contains_key(position_id) {
-                log::error!(
-                    "{failure} in `index.positions_open`: {position_id} not found in `self.positions`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for position_id in &self.index.positions_closed {
-            if !self.positions.contains_key(position_id) {
-                log::error!(
-                    "{failure} in `index.positions_closed`: {position_id} not found in `self.positions`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for strategy_id in &self.index.strategies {
-            if !self.index.strategy_orders.contains_key(strategy_id) {
-                log::error!(
-                    "{failure} in `index.strategies`: {strategy_id} not found in `index.strategy_orders`",
-                );
-                error_count += 1;
-            }
-        }
-
-        for exec_algorithm_id in &self.index.exec_algorithms {
-            if !self
-                .index
-                .exec_algorithm_orders
-                .contains_key(exec_algorithm_id)
-            {
-                log::error!(
-                    "{failure} in `index.exec_algorithms`: {exec_algorithm_id} not found in `index.exec_algorithm_orders`",
-                );
-                error_count += 1;
-            }
-        }
+        error_count += Self::count_index_ids_missing(
+            "strategies",
+            &self.index.strategies,
+            "index.strategy_orders",
+            |strategy_id| self.index.strategy_orders.contains_key(strategy_id),
+        );
+        error_count += Self::count_index_ids_missing(
+            "exec_algorithms",
+            &self.index.exec_algorithms,
+            "index.exec_algorithm_orders",
+            |exec_algorithm_id| {
+                self.index
+                    .exec_algorithm_orders
+                    .contains_key(exec_algorithm_id)
+            },
+        );
 
         let total_us = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1605,6 +1887,26 @@ impl Cache {
             );
             false
         }
+    }
+
+    fn count_index_ids_missing<'a, T: Display + 'a>(
+        index_name: &str,
+        ids: impl IntoIterator<Item = &'a T>,
+        source_name: &str,
+        contains: impl Fn(&T) -> bool,
+    ) -> usize {
+        let mut count = 0;
+
+        for id in ids {
+            if !contains(id) {
+                log::error!(
+                    "{INTEGRITY_FAILURE} in `index.{index_name}`: {id} not found in `{source_name}`"
+                );
+                count += 1;
+            }
+        }
+
+        count
     }
 
     /// Checks for any residual open state and log warnings if any are found.
@@ -1631,765 +1933,15 @@ impl Cache {
         residuals
     }
 
-    /// Purges all closed orders from the cache that are older than `buffer_secs`.
-    ///
-    ///
-    /// Only orders that have been closed for at least this amount of time will be purged.
-    /// A value of 0 means purge all closed orders regardless of when they were closed.
-    ///
-    /// When `purge_from_database` is true, also requests deletion from the backing database.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database deletion cannot be queued.
-    pub fn purge_closed_orders(
-        &mut self,
-        ts_now: UnixNanos,
-        buffer_secs: u64,
-        purge_from_database: bool,
-    ) -> anyhow::Result<()> {
-        log::debug!(
-            "Purging closed orders{}",
-            if buffer_secs > 0 {
-                format!(" with buffer_secs={buffer_secs}")
-            } else {
-                String::new()
-            }
-        );
-
-        let Ok(buffer_ns) = DurationNanos::try_from_secs(buffer_secs) else {
-            log::warn!(
-                "Cannot purge closed orders: buffer_secs {buffer_secs} is not representable in `u64` nanoseconds"
-            );
-            return Ok(());
-        };
-        let purge_cutoff = ts_now.checked_sub(buffer_ns);
-
-        let mut affected_order_list_ids: AHashSet<OrderListId> = AHashSet::new();
-        let mut purged_client_order_ids: AHashSet<ClientOrderId> = AHashSet::new();
-        let mut result = Ok(());
-
-        'outer: for client_order_id in self.index.orders_closed.clone() {
-            if self.pending_order_executions.contains_key(&client_order_id) {
-                continue;
-            }
-            let purge_target = self.orders.get(&client_order_id).and_then(|order_cell| {
-                let order = order_cell.borrow();
-                if order.is_closed()
-                    && let Some(ts_closed) = order.ts_closed()
-                    && purge_cutoff.is_some_and(|cutoff| ts_closed <= cutoff)
-                {
-                    let linked = order.linked_order_ids().map(<[_]>::to_vec);
-                    let order_list_id = order.order_list_id();
-                    Some((linked, order_list_id))
-                } else {
-                    None
-                }
-            });
-
-            let Some((linked, order_list_id)) = purge_target else {
-                continue;
-            };
-
-            // Check any linked orders (contingency orders)
-            if let Some(linked_order_ids) = linked {
-                for linked_order_id in &linked_order_ids {
-                    if let Some(linked_order_cell) = self.orders.get(linked_order_id)
-                        && linked_order_cell.borrow().is_open()
-                    {
-                        // Do not purge if linked order still open
-                        continue 'outer;
-                    }
-                }
-            }
-
-            if let Some(order_list_id) = order_list_id {
-                affected_order_list_ids.insert(order_list_id);
-            }
-
-            match self.purge_order_checked(client_order_id, purge_from_database) {
-                Ok(true) => {
-                    purged_client_order_ids.insert(client_order_id);
-                }
-                Ok(false) => {}
-                Err(e) => {
-                    result = Err(e);
-                    break;
-                }
-            }
-        }
-
-        if !purged_client_order_ids.is_empty() {
-            self.index
-                .venue_order_ids
-                .retain(|_, owner| !purged_client_order_ids.contains(owner));
-        }
-
-        for order_list_id in affected_order_list_ids {
-            if let Some(order_list) = self.order_lists.get(&order_list_id) {
-                let all_purged = order_list
-                    .client_order_ids
-                    .iter()
-                    .all(|id| !self.orders.contains_key(id));
-
-                if all_purged {
-                    self.order_lists.remove(&order_list_id);
-                    log::info!("Purged {order_list_id}");
-                }
-            }
-        }
-
-        result
-    }
-
-    /// Purges all closed positions from the cache that are older than `buffer_secs`.
-    ///
-    /// When `purge_from_database` is true, also requests deletion from the backing database.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database deletion cannot be queued.
-    pub fn purge_closed_positions(
-        &mut self,
-        ts_now: UnixNanos,
-        buffer_secs: u64,
-        purge_from_database: bool,
-    ) -> anyhow::Result<()> {
-        log::debug!(
-            "Purging closed positions{}",
-            if buffer_secs > 0 {
-                format!(" with buffer_secs={buffer_secs}")
-            } else {
-                String::new()
-            }
-        );
-
-        let Ok(buffer_ns) = DurationNanos::try_from_secs(buffer_secs) else {
-            log::warn!(
-                "Cannot purge closed positions: buffer_secs {buffer_secs} is not representable in `u64` nanoseconds"
-            );
-            return Ok(());
-        };
-        let purge_cutoff = ts_now.checked_sub(buffer_ns);
-
-        for position_id in self.index.positions_closed.clone() {
-            let should_purge = self.positions.get(&position_id).is_some_and(|cell| {
-                let position = cell.borrow();
-                position.is_closed()
-                    && position.ts_closed.is_some_and(|ts_closed| {
-                        purge_cutoff.is_some_and(|cutoff| ts_closed <= cutoff)
-                    })
-            });
-
-            if should_purge {
-                self.purge_position(position_id, purge_from_database)?;
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Purges the order with the `client_order_id` from the cache (if found).
-    ///
-    /// For safety, an order is prevented from being purged if it's open.
-    ///
-    /// When `purge_from_database` is true, also requests deletion from the backing database.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database deletion cannot be queued.
-    pub fn purge_order(
-        &mut self,
-        client_order_id: ClientOrderId,
-        purge_from_database: bool,
-    ) -> anyhow::Result<()> {
-        if self.purge_order_checked(client_order_id, purge_from_database)? {
-            self.index
-                .venue_order_ids
-                .retain(|_, owner| owner != &client_order_id);
-        }
-
-        Ok(())
-    }
-
-    fn purge_order_checked(
-        &mut self,
-        client_order_id: ClientOrderId,
-        purge_from_database: bool,
-    ) -> anyhow::Result<bool> {
-        if purge_from_database
-            && let Some(database) = &self.database
-            && self
-                .orders
-                .get(&client_order_id)
-                .is_none_or(|order| !order.borrow().is_open())
-        {
-            database.delete_order(&client_order_id)?;
-        }
-
-        Ok(self.purge_order_except_aliases(client_order_id))
-    }
-
-    /// Removes the order and its indexes, leaving the reverse venue order ID aliases for the
-    /// caller to sweep by owner, so a bulk purge pays for one pass rather than one pass per order.
-    ///
-    /// Returns whether the order was purged, so a skipped purge leaves its aliases intact.
-    fn purge_order_except_aliases(&mut self, client_order_id: ClientOrderId) -> bool {
-        struct OrderDetails {
-            is_open: bool,
-            instrument_id: InstrumentId,
-            strategy_id: StrategyId,
-            account_id: Option<AccountId>,
-            exec_algorithm_id: Option<ExecAlgorithmId>,
-            exec_spawn_id: Option<ClientOrderId>,
-            position_id: Option<PositionId>,
-        }
-
-        let order_cell = self.orders.get(&client_order_id).cloned();
-        let order_details = order_cell.as_ref().map(|cell| {
-            let order = cell.borrow();
-            OrderDetails {
-                is_open: order.is_open(),
-                instrument_id: order.instrument_id(),
-                strategy_id: order.strategy_id(),
-                account_id: order.account_id(),
-                exec_algorithm_id: order.exec_algorithm_id(),
-                exec_spawn_id: order.exec_spawn_id(),
-                position_id: order.position_id(),
-            }
-        });
-
-        if order_details
-            .as_ref()
-            .is_some_and(|details| details.is_open)
-        {
-            log::warn!("Order {client_order_id} found open when purging, skipping purge");
-            return false;
-        }
-
-        if order_details.is_some() {
-            self.orders.remove(&client_order_id);
-        } else {
-            log::warn!("Order {client_order_id} not found when purging");
-        }
-
-        let indexed_position_id = self.index.order_position.remove(&client_order_id);
-        let indexed_strategy_id = self.index.order_strategy.remove(&client_order_id);
-        self.index.order_client.remove(&client_order_id);
-        self.index.client_order_ids.remove(&client_order_id);
-
-        if let Some(details) = &order_details {
-            if let Some(venue_orders) = self
-                .index
-                .venue_orders
-                .get_mut(&details.instrument_id.venue)
-            {
-                venue_orders.remove(&client_order_id);
-                if venue_orders.is_empty() {
-                    self.index.venue_orders.remove(&details.instrument_id.venue);
-                }
-            }
-
-            // As with the strategy buckets below, an absent bucket is left absent: recreating
-            // it would suppress the `index.instrument_positions` integrity check.
-            // As with the strategy buckets below, an absent bucket is left absent: recreating
-            // it would suppress the `index.instrument_positions` integrity check.
-            let instrument_orders_became_empty = self
-                .index
-                .instrument_orders
-                .get_mut(&details.instrument_id)
-                .is_some_and(|instrument_orders| {
-                    instrument_orders.remove(&client_order_id);
-                    instrument_orders.is_empty()
-                });
-
-            let has_instrument_positions = self
-                .index
-                .instrument_positions
-                .get(&details.instrument_id)
-                .is_some_and(|positions| !positions.is_empty());
-
-            if instrument_orders_became_empty && !has_instrument_positions {
-                self.index.instrument_orders.remove(&details.instrument_id);
-            }
-
-            if let Some(exec_algorithm_id) = details.exec_algorithm_id {
-                let became_empty = self
-                    .index
-                    .exec_algorithm_orders
-                    .get_mut(&exec_algorithm_id)
-                    .is_some_and(|orders| {
-                        orders.remove(&client_order_id);
-                        orders.is_empty()
-                    });
-
-                if became_empty {
-                    self.index.exec_algorithm_orders.remove(&exec_algorithm_id);
-                    self.index.exec_algorithms.remove(&exec_algorithm_id);
-                }
-            }
-
-            if let Some(account_id) = details.account_id
-                && let Some(account_orders) = self.index.account_orders.get_mut(&account_id)
-            {
-                account_orders.remove(&client_order_id);
-                if account_orders.is_empty() {
-                    self.index.account_orders.remove(&account_id);
-                }
-            }
-
-            if let Some(exec_spawn_id) = details.exec_spawn_id
-                && let Some(spawn_orders) = self.index.exec_spawn_orders.get_mut(&exec_spawn_id)
-            {
-                spawn_orders.remove(&client_order_id);
-                if spawn_orders.is_empty() {
-                    self.index.exec_spawn_orders.remove(&exec_spawn_id);
-                }
-            }
-        }
-
-        let mut position_ids = AHashSet::new();
-        if let Some(position_id) = indexed_position_id {
-            position_ids.insert(position_id);
-        }
-
-        if let Some(position_id) = order_details
-            .as_ref()
-            .and_then(|details| details.position_id)
-        {
-            position_ids.insert(position_id);
-        }
-
-        let mut strategy_ids = AHashSet::new();
-        if let Some(strategy_id) = indexed_strategy_id {
-            strategy_ids.insert(strategy_id);
-        }
-
-        if let Some(details) = &order_details {
-            strategy_ids.insert(details.strategy_id);
-        }
-
-        for position_id in position_ids {
-            if self.positions.contains_key(&position_id) {
-                if let Some(position_orders) = self.index.position_orders.get_mut(&position_id) {
-                    position_orders.remove(&client_order_id);
-                }
-                continue;
-            }
-
-            let has_other_orders =
-                if let Some(position_orders) = self.index.position_orders.get_mut(&position_id) {
-                    position_orders.remove(&client_order_id);
-                    !position_orders.is_empty()
-                } else {
-                    self.index
-                        .order_position
-                        .values()
-                        .any(|candidate| *candidate == position_id)
-                };
-
-            if has_other_orders {
-                continue;
-            }
-
-            self.index.position_orders.remove(&position_id);
-            if let Some(strategy_id) = self.index.position_strategy.remove(&position_id) {
-                strategy_ids.insert(strategy_id);
-                if let Some(strategy_positions) =
-                    self.index.strategy_positions.get_mut(&strategy_id)
-                {
-                    strategy_positions.remove(&position_id);
-                    if strategy_positions.is_empty() {
-                        self.index.strategy_positions.remove(&strategy_id);
-                    }
-                }
-            }
-
-            if let Some(details) = &order_details
-                && let Some(venue_positions) = self
-                    .index
-                    .venue_positions
-                    .get_mut(&details.instrument_id.venue)
-            {
-                venue_positions.remove(&position_id);
-                if venue_positions.is_empty() {
-                    self.index
-                        .venue_positions
-                        .remove(&details.instrument_id.venue);
-                }
-            }
-        }
-
-        for strategy_id in strategy_ids {
-            // An absent reverse bucket is not an empty one: it means the index is already
-            // inconsistent, possibly while another cached order still uses this strategy.
-            // Retiring the registry entry here would both drop a live strategy from
-            // `strategy_ids` and stop `check_integrity` reporting the missing bucket, so the
-            // absent case is left exactly as found.
-            let strategy_orders_became_empty = self
-                .index
-                .strategy_orders
-                .get_mut(&strategy_id)
-                .is_some_and(|strategy_orders| {
-                    strategy_orders.remove(&client_order_id);
-                    strategy_orders.is_empty()
-                });
-
-            let has_positions = self
-                .index
-                .strategy_positions
-                .get(&strategy_id)
-                .is_some_and(|strategy_positions| !strategy_positions.is_empty());
-
-            if strategy_orders_became_empty && !has_positions {
-                self.index.strategy_orders.remove(&strategy_id);
-                self.index.strategies.remove(&strategy_id);
-            }
-        }
-
-        self.index.exec_spawn_orders.remove(&client_order_id);
-
-        self.index.orders.remove(&client_order_id);
-        self.index.orders_active_local.remove(&client_order_id);
-        self.index.orders_open.remove(&client_order_id);
-        self.index.orders_closed.remove(&client_order_id);
-        self.index.orders_emulated.remove(&client_order_id);
-        self.index.orders_inflight.remove(&client_order_id);
-        self.index.orders_pending_cancel.remove(&client_order_id);
-
-        if order_details.is_some() {
-            log::info!("Purged order {client_order_id}");
-        }
-
-        true
-    }
-
-    /// Purges the position with the `position_id` from the cache (if found).
-    ///
-    /// For safety, a position is prevented from being purged if it's open.
-    ///
-    /// When `purge_from_database` is true, also requests deletion from the backing database.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database deletion cannot be queued.
-    pub fn purge_position(
-        &mut self,
-        position_id: PositionId,
-        purge_from_database: bool,
-    ) -> anyhow::Result<()> {
-        // Keep the cell alive during index cleanup without cloning position history
-        let position_cell = self.positions.get(&position_id).cloned();
-        let position = position_cell.as_ref().map(|cell| cell.borrow());
-
-        // Prevent purging open positions
-        if let Some(ref pos) = position
-            && pos.is_open()
-        {
-            log::warn!("Position {position_id} found open when purging, skipping purge");
-            return Ok(());
-        }
-
-        self.delete_position_from_database(position_id, purge_from_database)?;
-
-        // If position exists in cache, remove it and clean up position-specific indices
-        if let Some(ref pos) = position {
-            self.positions.remove(&position_id);
-
-            // Remove from venue positions index
-            if let Some(venue_positions) =
-                self.index.venue_positions.get_mut(&pos.instrument_id.venue)
-            {
-                venue_positions.remove(&position_id);
-                if venue_positions.is_empty() {
-                    self.index.venue_positions.remove(&pos.instrument_id.venue);
-                }
-            }
-
-            // Remove from instrument positions index
-            let instrument_positions_became_empty = self
-                .index
-                .instrument_positions
-                .get_mut(&pos.instrument_id)
-                .is_some_and(|positions| {
-                    positions.remove(&position_id);
-                    positions.is_empty()
-                });
-
-            if instrument_positions_became_empty {
-                self.index.instrument_positions.remove(&pos.instrument_id);
-                let instrument_orders_empty = self
-                    .index
-                    .instrument_orders
-                    .get(&pos.instrument_id)
-                    .is_some_and(|orders| orders.is_empty());
-
-                if instrument_orders_empty {
-                    self.index.instrument_orders.remove(&pos.instrument_id);
-                }
-            }
-
-            // Remove from strategy positions index
-            let strategy_positions_became_empty = self
-                .index
-                .strategy_positions
-                .get_mut(&pos.strategy_id)
-                .is_some_and(|positions| {
-                    positions.remove(&position_id);
-                    positions.is_empty()
-                });
-
-            if strategy_positions_became_empty {
-                self.index.strategy_positions.remove(&pos.strategy_id);
-                let strategy_orders_empty = self
-                    .index
-                    .strategy_orders
-                    .get(&pos.strategy_id)
-                    .is_some_and(|orders| orders.is_empty());
-
-                if strategy_orders_empty {
-                    self.index.strategy_orders.remove(&pos.strategy_id);
-                    self.index.strategies.remove(&pos.strategy_id);
-                }
-            }
-
-            // Remove from account positions index
-            if let Some(account_positions) = self.index.account_positions.get_mut(&pos.account_id) {
-                account_positions.remove(&position_id);
-                if account_positions.is_empty() {
-                    self.index.account_positions.remove(&pos.account_id);
-                }
-            }
-
-            // Remove position ID from orders that reference it
-            for client_order_id in pos.client_order_ids() {
-                self.index.order_position.remove(&client_order_id);
-            }
-
-            log::info!("Purged position {position_id}");
-        } else {
-            log::warn!("Position {position_id} not found when purging");
-        }
-
-        // Always clean up position indices (even if position not in cache)
-        self.index.position_strategy.remove(&position_id);
-        self.index.position_oms.remove(&position_id);
-        self.index.position_orders.remove(&position_id);
-        self.index.positions.remove(&position_id);
-        self.index.positions_open.remove(&position_id);
-        self.index.positions_closed.remove(&position_id);
-
-        // Always clean up position snapshots (even if position not in cache)
-        self.position_snapshots.remove(&position_id);
-        self.bump_position_snapshot_revision(position_id);
-        Ok(())
-    }
-
-    fn delete_position_from_database(
-        &self,
-        position_id: PositionId,
-        requested: bool,
-    ) -> anyhow::Result<()> {
-        if requested && let Some(database) = &self.database {
-            database.delete_position(&position_id)?;
-        }
-
-        Ok(())
-    }
-
-    /// Purges the instrument with the `instrument_id` from the cache (if found).
-    ///
-    /// The instrument record and its market data are removed:
-    /// any synthetic with the same id, order book and own-order-book state, quote/trade
-    /// histories, mark/index/funding price histories, instrument status and close, bars
-    /// for any `BarType` referencing the instrument. Order and position indexes remain
-    /// while their records are retained, preserving historical queries and realized PnL.
-    ///
-    /// For safety, an instrument is prevented from being purged while any associated
-    /// order is non-terminal (anything not in `orders_closed`, including
-    /// initialized, submitted, accepted, emulated, released, or inflight states) or
-    /// any associated position is non-closed.
-    ///
-    /// Active subscriptions and other live data-engine state are not touched here;
-    /// those belong to the data and execution engines.
-    ///
-    /// # Warning
-    ///
-    /// Intended for actors and strategies that have their own lifecycle logic for
-    /// deciding when an instrument is no longer needed. Purging an instrument that any
-    /// other actor, strategy, or engine still relies on may cause incorrect behavior
-    /// (missing instrument lookups, lost market-data history). The caller is
-    /// responsible for ensuring the instrument is no longer in use before purging.
-    fn purge_instrument_inner(&mut self, instrument_id: InstrumentId, skip_order_guard: bool) {
-        #[cfg(feature = "defi")]
-        let defi_found = self.defi.pools.contains_key(&instrument_id)
-            || self.defi.pool_profilers.contains_key(&instrument_id);
-        #[cfg(not(feature = "defi"))]
-        let defi_found = false;
-
-        let found = self.instruments.contains_key(&instrument_id)
-            || self.synthetics.contains_key(&instrument_id)
-            || defi_found;
-
-        if !found {
-            log::warn!("Instrument {instrument_id} not found when purging");
-            return;
-        }
-
-        if !skip_order_guard && let Some(orders) = self.index.instrument_orders.get(&instrument_id)
-        {
-            let has_non_terminal = orders
-                .iter()
-                .any(|client_order_id| !self.index.orders_closed.contains(client_order_id));
-
-            if has_non_terminal {
-                log::warn!(
-                    "Instrument {instrument_id} has non-terminal orders when purging, skipping purge"
-                );
-                return;
-            }
-        }
-
-        if let Some(positions) = self.index.instrument_positions.get(&instrument_id) {
-            let has_non_closed = positions
-                .iter()
-                .any(|position_id| !self.index.positions_closed.contains(position_id));
-
-            if has_non_closed {
-                log::warn!(
-                    "Instrument {instrument_id} has non-closed positions when purging, skipping purge"
-                );
-                return;
-            }
-        }
-
-        self.instruments.remove(&instrument_id);
-        self.synthetics.remove(&instrument_id);
-        self.books.remove(&instrument_id);
-        self.own_books.remove(&instrument_id);
-        self.quotes.remove(&instrument_id);
-        self.trades.remove(&instrument_id);
-        self.mark_prices.remove(&instrument_id);
-        self.index_prices.remove(&instrument_id);
-        self.funding_rates.remove(&instrument_id);
-        self.instrument_statuses.remove(&instrument_id);
-        self.instrument_closes.remove(&instrument_id);
-        self.greeks.remove(&instrument_id);
-        self.option_greeks.remove(&instrument_id);
-
-        self.bars
-            .retain(|bar_type, _| bar_type.instrument_id() != instrument_id);
-
-        #[cfg(feature = "defi")]
-        {
-            self.defi.pools.remove(&instrument_id);
-            self.defi.pool_profilers.remove(&instrument_id);
-        }
-
-        log::info!("Purged instrument {instrument_id}");
-    }
-
-    /// Purges the instrument with the `instrument_id` from the cache.
-    ///
-    /// This refuses to purge when associated orders or positions remain in
-    /// non-terminal state.
-    pub fn purge_instrument(&mut self, instrument_id: InstrumentId) {
-        self.purge_instrument_inner(instrument_id, false);
-    }
-
-    /// Purges the instrument with the `instrument_id` from the cache while skipping the
-    /// non-terminal order guard.
-    ///
-    /// This still refuses to purge when any associated position is non-closed. Intended
-    /// for actors which own an instrument-expiration lifecycle and have already invalidated
-    /// any remaining order state externally, but may still observe order-terminal events
-    /// arriving later than the cleanup decision. Order objects and their indexes remain
-    /// available even after the instrument record is removed.
-    pub fn purge_instrument_skip_order_guard(&mut self, instrument_id: InstrumentId) {
-        self.purge_instrument_inner(instrument_id, true);
-    }
-
-    /// Purges all account state events which are outside the lookback window.
-    ///
-    /// Only events which are outside the lookback window will be purged.
-    /// A value of 0 purges all but the latest account state event.
-    ///
-    /// When `purge_from_database` is true, also requests deletion from the backing database.
-    /// Redis and PostgreSQL log the request and retain the full account history for replay.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the database deletion cannot be queued.
-    pub fn purge_account_events(
-        &mut self,
-        ts_now: UnixNanos,
-        lookback_secs: u64,
-        purge_from_database: bool,
-    ) -> anyhow::Result<()> {
-        log::debug!(
-            "Purging account events{}",
-            if lookback_secs > 0 {
-                format!(" with lookback_secs={lookback_secs}")
-            } else {
-                String::new()
-            }
-        );
-
-        for account_cell in self.accounts.values() {
-            let mut account = account_cell.borrow_mut();
-            let event_count = account.event_count();
-            let events_before =
-                (purge_from_database && self.database.is_some()).then(|| account.events());
-            account.purge_account_events(ts_now, lookback_secs);
-            let count_diff = event_count - account.event_count();
-            if count_diff > 0 {
-                log::info!(
-                    "Purged {} event(s) from account {}",
-                    count_diff,
-                    account.id()
-                );
-
-                if let Some(database) = &self.database
-                    && let Some(events_before) = events_before
-                {
-                    Self::delete_purged_account_events(
-                        database.as_ref(),
-                        &account,
-                        &events_before,
-                    )?;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn delete_purged_account_events(
-        database: &dyn CacheDatabaseAdapter,
-        account: &AccountAny,
-        events_before: &[AccountState],
-    ) -> anyhow::Result<()> {
-        let retained: AHashSet<_> = account
-            .events()
-            .iter()
-            .map(|event| event.event_id)
-            .collect();
-
-        for event in events_before {
-            if retained.contains(&event.event_id) {
-                continue;
-            }
-
-            database.delete_account_event(&account.id(), &event.event_id.to_string())?;
-        }
-
-        Ok(())
-    }
-
     /// Clears the caches index.
     pub fn clear_index(&mut self) {
         self.index.clear();
         log::debug!("Cleared index");
+    }
+
+    /// Removes all own order books from the cache.
+    pub fn clear_own_order_books(&mut self) {
+        self.own_books.clear();
     }
 
     /// Resets the cache.
@@ -2397,8 +1949,8 @@ impl Cache {
     /// All stateful fields are reset to their initial value. Instruments,
     /// currencies, and synthetics are retained when `drop_instruments_on_reset`
     /// is `false` so that repeated backtest runs can reuse the same dataset. External order claims
-    /// and execution client account, route, and external client registrations are retained so
-    /// registered strategy and client routing remain configured across resets.
+    /// and execution client account, route, external client, and OMS registrations are retained
+    /// along with strategy OMS overrides.
     pub fn reset(&mut self) {
         log::debug!("Resetting cache");
 
@@ -2417,26 +1969,27 @@ impl Cache {
         self.accounts.clear();
         self.orders.clear();
         self.pending_order_executions.clear();
-        self.orders_dispatched.clear();
         self.order_lists.clear();
+        self.orders_dispatched.clear();
+        self.orders_purged.clear();
         self.positions.clear();
         self.position_snapshots.clear();
         self.position_snapshot_revisions.clear();
         self.greeks.clear();
         self.option_greeks.clear();
         self.yield_curves.clear();
+        self.custom_data.clear();
 
         if self.config.drop_instruments_on_reset {
+            #[cfg(feature = "defi")]
+            self.defi.clear_currencies();
             self.currencies.clear();
             self.instruments.clear();
             self.synthetics.clear();
         }
 
         #[cfg(feature = "defi")]
-        {
-            self.defi.pools.clear();
-            self.defi.pool_profilers.clear();
-        }
+        self.defi.clear_pools();
 
         self.clear_index();
 
@@ -2473,36 +2026,53 @@ impl Cache {
     /// Adds a raw bytes `value` to the cache under the `key`.
     ///
     /// The cache stores only raw bytes; interpretation is the caller's responsibility.
+    /// The `position_oms:` key prefix is reserved for position OMS metadata.
+    ///
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if persisting the entry to the backing database fails.
+    /// Returns an error if the key is invalid or reserved, the value is empty, or the backing
+    /// reports a DeFi currency integrity conflict.
     pub fn add(&mut self, key: &str, value: Bytes) -> anyhow::Result<()> {
         // Keys are opaque and may embed exchange symbols, which need not be ASCII
         check_valid_string_utf8(key, stringify!(key))?;
         check_predicate_false(value.is_empty(), stringify!(value))?;
+        anyhow::ensure!(
+            !key.starts_with(POSITION_OMS_KEY_PREFIX),
+            "Cache key prefix {POSITION_OMS_KEY_PREFIX} is reserved for position OMS metadata"
+        );
 
         log::debug!("Adding general {key}");
         self.general.insert(key.to_string(), value.clone());
 
         if let Some(database) = &mut self.database {
-            database.add(key.to_string(), value)?;
+            handle_persistence_result(
+                format_args!("persist entry {key}"),
+                database.add(key.to_string(), value),
+            )?;
         }
+
         Ok(())
     }
 
     /// Adds an `OrderBook` to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the order book to the backing database fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn add_order_book(&mut self, book: OrderBook) -> anyhow::Result<()> {
         log::debug!("Adding `OrderBook` {}", book.instrument_id);
 
         if self.config.save_market_data
             && let Some(database) = &mut self.database
         {
-            database.add_order_book(&book)?;
+            handle_persistence_result(
+                format_args!("persist order book {}", book.instrument_id),
+                database.add_order_book(&book),
+            )?;
         }
 
         self.books.insert(book.instrument_id, book);
@@ -2511,9 +2081,11 @@ impl Cache {
 
     /// Adds an `OwnOrderBook` to the cache.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if persisting the own order book fails.
+    /// This operation updates memory only.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "infallible operation retains its existing public signature"
+    )]
     pub fn add_own_order_book(&mut self, own_book: OwnOrderBook) -> anyhow::Result<()> {
         log::debug!("Adding `OwnOrderBook` {}", own_book.instrument_id);
 
@@ -2523,9 +2095,11 @@ impl Cache {
 
     /// Adds the `mark_price` update to the cache.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if persisting the mark price to the backing database fails.
+    /// This operation updates memory only.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "infallible operation retains its existing public signature"
+    )]
     pub fn add_mark_price(&mut self, mark_price: MarkPriceUpdate) -> anyhow::Result<()> {
         log::debug!("Adding `MarkPriceUpdate` for {}", mark_price.instrument_id);
 
@@ -2536,16 +2110,18 @@ impl Cache {
         let mark_prices_deque = self
             .mark_prices
             .entry(mark_price.instrument_id)
-            .or_insert_with(|| BoundedVecDeque::new(self.config.tick_capacity));
+            .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
         mark_prices_deque.push_front(mark_price);
         Ok(())
     }
 
     /// Adds the `index_price` update to the cache.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if persisting the index price to the backing database fails.
+    /// This operation updates memory only.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "infallible operation retains its existing public signature"
+    )]
     pub fn add_index_price(&mut self, index_price: IndexPriceUpdate) -> anyhow::Result<()> {
         log::debug!(
             "Adding `IndexPriceUpdate` for {}",
@@ -2559,16 +2135,18 @@ impl Cache {
         let index_prices_deque = self
             .index_prices
             .entry(index_price.instrument_id)
-            .or_insert_with(|| BoundedVecDeque::new(self.config.tick_capacity));
+            .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
         index_prices_deque.push_front(index_price);
         Ok(())
     }
 
     /// Adds the `funding_rate` update to the cache.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if persisting the funding rate update to the backing database fails.
+    /// This operation updates memory only.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "infallible operation retains its existing public signature"
+    )]
     pub fn add_funding_rate(&mut self, funding_rate: FundingRateUpdate) -> anyhow::Result<()> {
         log::debug!(
             "Adding `FundingRateUpdate` for {}",
@@ -2582,16 +2160,18 @@ impl Cache {
         let funding_rates_deque = self
             .funding_rates
             .entry(funding_rate.instrument_id)
-            .or_insert_with(|| BoundedVecDeque::new(self.config.tick_capacity));
+            .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
         funding_rates_deque.push_front(funding_rate);
         Ok(())
     }
 
     /// Adds the given `funding rates` to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the trade ticks to the backing database fails.
+    /// Returns an error if the slice is empty or the backing reports a DeFi currency integrity error.
     pub fn add_funding_rates(&mut self, funding_rates: &[FundingRateUpdate]) -> anyhow::Result<()> {
         check_slice_not_empty(funding_rates, stringify!(funding_rates))?;
 
@@ -2601,7 +2181,10 @@ impl Cache {
             && let Some(database) = &mut self.database
         {
             for funding_rate in funding_rates {
-                database.add_funding_rate(funding_rate)?;
+                handle_persistence_result(
+                    format_args!("persist funding rate {}", funding_rate.instrument_id),
+                    database.add_funding_rate(funding_rate),
+                )?;
             }
         }
 
@@ -2609,17 +2192,20 @@ impl Cache {
             let funding_rate_deque = self
                 .funding_rates
                 .entry(funding_rate.instrument_id)
-                .or_insert_with(|| BoundedVecDeque::new(self.config.tick_capacity));
+                .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
             funding_rate_deque.push_front(*funding_rate);
         }
+
         Ok(())
     }
 
     /// Adds the `instrument_status` update to the cache.
     ///
-    /// # Errors
-    ///
-    /// Returns an error if persisting the instrument status to the backing database fails.
+    /// This operation updates memory only.
+    #[expect(
+        clippy::missing_errors_doc,
+        reason = "infallible operation retains its existing public signature"
+    )]
     pub fn add_instrument_status(&mut self, status: InstrumentStatus) -> anyhow::Result<()> {
         log::debug!("Adding `InstrumentStatus` for {}", status.instrument_id);
 
@@ -2630,58 +2216,73 @@ impl Cache {
         let statuses_deque = self
             .instrument_statuses
             .entry(status.instrument_id)
-            .or_insert_with(|| BoundedVecDeque::new(self.config.tick_capacity));
+            .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
         statuses_deque.push_front(status);
         Ok(())
     }
 
     /// Adds an instrument close to the cache.
     ///
-    /// A close already cached for the same instrument is overwritten. With a backing database, the
-    /// replacement is queued for persistence before the in-memory value is updated. A later
-    /// database error is logged by the adapter and does not roll back the cached value.
+    /// A close already cached for the same instrument is overwritten.
+    ///
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if the close cannot be queued for persistence.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn add_instrument_close(&mut self, close: InstrumentClose) -> anyhow::Result<()> {
         log::debug!("Adding `InstrumentClose` for {}", close.instrument_id);
 
         if let Some(database) = &self.database {
-            database.add_instrument_close(&close)?;
+            handle_persistence_result(
+                format_args!("persist instrument close {}", close.instrument_id),
+                database.add_instrument_close(&close),
+            )?;
         }
 
-        self.instrument_closes.insert(close.instrument_id, close);
+        self.cache_instrument_close(close);
         Ok(())
+    }
+
+    /// Stores the latest close in memory without writing it to the backing database.
+    pub fn cache_instrument_close(&mut self, close: InstrumentClose) {
+        self.instrument_closes.insert(close.instrument_id, close);
     }
 
     /// Adds the `quote` tick to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the quote tick to the backing database fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn add_quote(&mut self, quote: QuoteTick) -> anyhow::Result<()> {
         log::debug!("Adding `QuoteTick` {}", quote.instrument_id);
 
         if self.config.save_market_data
             && let Some(database) = &mut self.database
         {
-            database.add_quote(&quote)?;
+            handle_persistence_result(
+                format_args!("persist quote {}", quote.instrument_id),
+                database.add_quote(&quote),
+            )?;
         }
 
         let quotes_deque = self
             .quotes
             .entry(quote.instrument_id)
-            .or_insert_with(|| BoundedVecDeque::new(self.config.tick_capacity));
+            .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
         quotes_deque.push_front(quote);
         Ok(())
     }
 
     /// Adds the `quotes` to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the quote ticks to the backing database fails.
+    /// Returns an error if the slice is empty or the backing reports a DeFi currency integrity error.
     pub fn add_quotes(&mut self, quotes: &[QuoteTick]) -> anyhow::Result<()> {
         check_slice_not_empty(quotes, stringify!(quotes))?;
 
@@ -2691,7 +2292,10 @@ impl Cache {
             && let Some(database) = &mut self.database
         {
             for quote in quotes {
-                database.add_quote(quote)?;
+                handle_persistence_result(
+                    format_args!("persist quote {}", quote.instrument_id),
+                    database.add_quote(quote),
+                )?;
             }
         }
 
@@ -2699,39 +2303,47 @@ impl Cache {
             let quotes_deque = self
                 .quotes
                 .entry(quote.instrument_id)
-                .or_insert_with(|| BoundedVecDeque::new(self.config.tick_capacity));
+                .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
             quotes_deque.push_front(*quote);
         }
+
         Ok(())
     }
 
     /// Adds the `trade` tick to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the trade tick to the backing database fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn add_trade(&mut self, trade: TradeTick) -> anyhow::Result<()> {
         log::debug!("Adding `TradeTick` {}", trade.instrument_id);
 
         if self.config.save_market_data
             && let Some(database) = &mut self.database
         {
-            database.add_trade(&trade)?;
+            handle_persistence_result(
+                format_args!("persist trade {}", trade.instrument_id),
+                database.add_trade(&trade),
+            )?;
         }
 
         let trades_deque = self
             .trades
             .entry(trade.instrument_id)
-            .or_insert_with(|| BoundedVecDeque::new(self.config.tick_capacity));
+            .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
         trades_deque.push_front(trade);
         Ok(())
     }
 
     /// Adds the give `trades` to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the trade ticks to the backing database fails.
+    /// Returns an error if the slice is empty or the backing reports a DeFi currency integrity error.
     pub fn add_trades(&mut self, trades: &[TradeTick]) -> anyhow::Result<()> {
         check_slice_not_empty(trades, stringify!(trades))?;
 
@@ -2741,7 +2353,10 @@ impl Cache {
             && let Some(database) = &mut self.database
         {
             for trade in trades {
-                database.add_trade(trade)?;
+                handle_persistence_result(
+                    format_args!("persist trade {}", trade.instrument_id),
+                    database.add_trade(trade),
+                )?;
             }
         }
 
@@ -2749,9 +2364,10 @@ impl Cache {
             let trades_deque = self
                 .trades
                 .entry(trade.instrument_id)
-                .or_insert_with(|| BoundedVecDeque::new(self.config.tick_capacity));
+                .or_insert_with(|| BoundedVecDeque::new(self.config.data_capacity));
             trades_deque.push_front(*trade);
         }
+
         Ok(())
     }
 
@@ -2760,16 +2376,21 @@ impl Cache {
     /// A newer bar is pushed, an older `ts_event` is skipped, and an equal
     /// `ts_event` replaces the front bar for time bars.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the bar to the backing database fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn add_bar(&mut self, bar: Bar) -> anyhow::Result<()> {
         log::debug!("Adding `Bar` {}", bar.bar_type);
 
         if self.config.save_market_data
             && let Some(database) = &mut self.database
         {
-            database.add_bar(&bar)?;
+            handle_persistence_result(
+                format_args!("persist bar {}", bar.bar_type),
+                database.add_bar(&bar),
+            )?;
         }
 
         let bars = self
@@ -2782,9 +2403,11 @@ impl Cache {
 
     /// Adds the `bars` to the cache, each following [`Cache::add_bar`].
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the bars to the backing database fails.
+    /// Returns an error if the slice is empty or the backing reports a DeFi currency integrity error.
     pub fn add_bars(&mut self, bars: &[Bar]) -> anyhow::Result<()> {
         check_slice_not_empty(bars, stringify!(bars))?;
 
@@ -2794,7 +2417,10 @@ impl Cache {
             && let Some(database) = &mut self.database
         {
             for bar in bars {
-                database.add_bar(bar)?;
+                handle_persistence_result(
+                    format_args!("persist bar {}", bar.bar_type),
+                    database.add_bar(bar),
+                )?;
             }
         }
 
@@ -2805,6 +2431,7 @@ impl Cache {
                 .or_insert_with(|| BoundedVecDeque::new(self.config.bar_capacity));
             insert_bar(bars_deque, *bar);
         }
+
         Ok(())
     }
 
@@ -2813,16 +2440,21 @@ impl Cache {
     /// Request-generated bars are added this way, since the cache is their only
     /// delivery path: bars older than the front are kept rather than skipped.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the bar to the backing database fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn add_bar_historical(&mut self, bar: Bar) -> anyhow::Result<()> {
         log::debug!("Adding historical `Bar` {}", bar.bar_type);
 
         if self.config.save_market_data
             && let Some(database) = &mut self.database
         {
-            database.add_bar(&bar)?;
+            handle_persistence_result(
+                format_args!("persist bar {}", bar.bar_type),
+                database.add_bar(&bar),
+            )?;
         }
 
         let bars = self
@@ -2833,21 +2465,38 @@ impl Cache {
         Ok(())
     }
 
+    /// Adds custom data as the newest entry in its bounded history.
+    ///
+    /// Each data type topic has its own history, limited by `CacheConfig::data_capacity`.
+    /// This operation updates memory only.
+    pub fn add_custom_data(&mut self, data: CustomData) {
+        if let Some(history) = self.custom_data.get_mut(&data.data_type) {
+            history.push_front(data);
+        } else {
+            let data_type = data.data_type.clone();
+            let mut history = BoundedVecDeque::new(self.config.data_capacity);
+            history.push_front(data);
+            self.custom_data.insert(data_type, history);
+        }
+    }
+
     /// Adds the `greeks` data to the cache.
     ///
-    /// With market-data persistence enabled, the adapter accepts the write before memory is updated.
-    /// Queued adapters can log later database failures without rolling back the cached value.
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if the adapter cannot accept the greeks data for persistence.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn add_greeks(&mut self, greeks: GreeksData) -> anyhow::Result<()> {
         log::debug!("Adding `GreeksData` {}", greeks.instrument_id);
 
         if self.config.save_market_data
             && let Some(database) = &mut self.database
         {
-            database.add_greeks(&greeks)?;
+            handle_persistence_result(
+                format_args!("persist Greeks {}", greeks.instrument_id),
+                database.add_greeks(&greeks),
+            )?;
         }
 
         self.greeks.insert(greeks.instrument_id, greeks);
@@ -2873,14 +2522,13 @@ impl Cache {
 
     /// Adds the `yield_curve` data to the cache.
     ///
-    /// With market-data persistence enabled, the adapter accepts the write before memory is updated.
-    /// Queued adapters can log later database failures without rolling back the cached value.
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The yield curve fails [`YieldCurve::validate`].
-    /// - The adapter cannot accept the yield curve data for persistence.
+    /// - The backing reports a DeFi currency integrity error.
     pub fn add_yield_curve(&mut self, yield_curve: YieldCurve) -> anyhow::Result<()> {
         yield_curve.validate()?;
 
@@ -2889,7 +2537,10 @@ impl Cache {
         if self.config.save_market_data
             && let Some(database) = &mut self.database
         {
-            database.add_yield_curve(&yield_curve)?;
+            handle_persistence_result(
+                format_args!("persist yield curve {}", yield_curve.curve_name),
+                database.add_yield_curve(&yield_curve),
+            )?;
         }
 
         self.yield_curves
@@ -2899,49 +2550,119 @@ impl Cache {
 
     /// Gets the yield curve for the `key`.
     pub fn yield_curve(&self, key: &str) -> Option<Box<dyn Fn(f64) -> f64>> {
-        self.yield_curves.get(key).map(|curve| {
+        self.yield_curve_ref(key).map(|curve| {
             let curve_clone = curve.clone();
             Box::new(move |expiry_in_years: f64| curve_clone.get_rate(expiry_in_years))
                 as Box<dyn Fn(f64) -> f64>
         })
     }
 
+    pub(crate) fn yield_curve_for_instrument(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> Option<&YieldCurve> {
+        if self.yield_curves.is_empty() {
+            return None;
+        }
+
+        self.yield_curve_ref(&instrument_id.to_string())
+    }
+
+    /// Returns the stored yield curve for `key`, or `None` if absent.
+    #[must_use]
+    pub fn yield_curve_ref(&self, key: &str) -> Option<&YieldCurve> {
+        self.yield_curves.get(key)
+    }
+
+    /// Iterates over stored yield curves in arbitrary order.
+    pub fn yield_curves(&self) -> impl ExactSizeIterator<Item = &YieldCurve> {
+        self.yield_curves.values()
+    }
+
     /// Adds the `currency` to the cache.
+    ///
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if persisting the currency to the backing database fails.
+    /// Returns an error if the currency definition conflicts with existing state or the backing
+    /// reports a DeFi currency integrity error.
     pub fn add_currency(&mut self, currency: Currency) -> anyhow::Result<()> {
+        #[cfg(feature = "defi")]
+        let token = nautilus_model::defi::currency::check(currency)?.is_some();
+        #[cfg(feature = "defi")]
+        if token {
+            self.check_cached_token_currency(currency.code)?;
+            Currency::register(currency, false)?;
+        }
+
         if self.currencies.contains_key(&currency.code) {
             return Ok(());
         }
+
         log::debug!("Adding `Currency` {}", currency.code);
 
         if let Some(database) = &mut self.database {
-            database.add_currency(&currency)?;
+            handle_persistence_result(
+                format_args!("persist currency {}", currency.code),
+                database.add_currency(&currency),
+            )?;
         }
 
         self.currencies.insert(currency.code, currency);
+
+        #[cfg(feature = "defi")]
+        if token {
+            self.defi.add_currency(currency.code);
+        }
+
         Ok(())
     }
 
     /// Adds the `instrument` to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the instrument to the backing database fails.
+    /// Returns an error if the instrument or its currency identities conflict with existing state,
+    /// or the backing reports a DeFi currency integrity error.
     pub fn add_instrument(&mut self, instrument: InstrumentAny) -> anyhow::Result<()> {
         log::debug!("Adding `Instrument` {}", instrument.id());
+
+        #[cfg(feature = "defi")]
+        let migration = self.check_instrument_migration(&instrument)?;
 
         // Ensure currencies exist in cache - safe to call repeatedly as add_currency is idempotent
         if let Some(base_currency) = instrument.base_currency() {
             self.add_currency(base_currency)?;
         }
+
         self.add_currency(instrument.quote_currency())?;
         self.add_currency(instrument.settlement_currency())?;
+        if let Some(currency) = instrument.strike_currency() {
+            self.add_currency(currency)?;
+        }
 
         if let Some(database) = &mut self.database {
-            database.add_instrument(&instrument)?;
+            #[cfg(feature = "defi")]
+            if let Some(migration) = migration {
+                handle_persistence_result(
+                    format_args!("persist instrument {}", instrument.id()),
+                    database.add_defi_instrument(&instrument, migration),
+                )?;
+            } else {
+                handle_persistence_result(
+                    format_args!("persist instrument {}", instrument.id()),
+                    database.add_instrument(&instrument),
+                )?;
+            }
+
+            #[cfg(not(feature = "defi"))]
+            handle_persistence_result(
+                format_args!("persist instrument {}", instrument.id()),
+                database.add_instrument(&instrument),
+            )?;
         }
 
         self.instruments.insert(instrument.id(), instrument);
@@ -2950,14 +2671,19 @@ impl Cache {
 
     /// Adds the `synthetic` instrument to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the synthetic instrument to the backing database fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn add_synthetic(&mut self, synthetic: SyntheticInstrument) -> anyhow::Result<()> {
         log::debug!("Adding `SyntheticInstrument` {}", synthetic.id);
 
         if let Some(database) = &mut self.database {
-            database.add_synthetic(&synthetic)?;
+            handle_persistence_result(
+                format_args!("persist synthetic {}", synthetic.id),
+                database.add_synthetic(&synthetic),
+            )?;
         }
 
         self.synthetics.insert(synthetic.id, synthetic);
@@ -2988,21 +2714,28 @@ impl Cache {
         for currency in Self::state_currencies(&state) {
             self.add_currency(currency)?;
         }
+
         Ok(())
     }
 
     /// Adds the `account` to the cache.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the account or its currencies to the backing database fails.
+    /// Returns an error if a referenced currency conflicts with existing state or the backing
+    /// reports a DeFi currency integrity error.
     pub fn add_account(&mut self, account: AccountAny) -> anyhow::Result<()> {
         log::debug!("Adding `Account` {}", account.id());
 
         self.add_account_currencies(&account)?;
 
         if let Some(database) = &mut self.database {
-            database.add_account(&account)?;
+            handle_persistence_result(
+                format_args!("persist account {}", account.id()),
+                database.add_account(&account),
+            )?;
         }
 
         let account_id = account.id();
@@ -3072,7 +2805,6 @@ impl Cache {
         overwrite: bool,
     ) -> anyhow::Result<()> {
         self.validate_venue_order_id_ownership(client_order_id, venue_order_id)?;
-
         if let Some(existing_venue_order_id) = self.index.client_order_ids.get(client_order_id)
             && !overwrite
             && existing_venue_order_id != venue_order_id
@@ -3109,6 +2841,8 @@ impl Cache {
 
     /// Adds the `order` to the cache indexed with any given identifiers.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Parameters
     ///
     /// `replace_existing`: Replaces an existing order with the same client order ID. Emulated
@@ -3116,10 +2850,10 @@ impl Cache {
     ///
     /// # Errors
     ///
-    /// Returns an error if the client order ID exists and `replace_existing` is false, a
-    /// replacement claims another order's venue order ID, or persistence fails. The order and
-    /// every index are committed to memory before persistence is attempted, so a persistence
-    /// error leaves the cache internally consistent.
+    /// Returns an error if:
+    /// - The client order ID exists and `replace_existing` is false.
+    /// - The order claims a venue order ID that belongs to another order.
+    /// - The backing reports a DeFi currency integrity error.
     pub fn add_order(
         &mut self,
         order: OrderAny,
@@ -3127,6 +2861,33 @@ impl Cache {
         client_id: Option<ClientId>,
         replace_existing: bool,
     ) -> anyhow::Result<()> {
+        let client_order_id = order.client_order_id();
+        let order = self.insert_order(order, position_id, client_id, replace_existing)?;
+        if let Some(position_id) = position_id {
+            self.persist_position_id(&position_id, &client_order_id)?;
+        }
+
+        if let Some(database) = &self.database {
+            handle_persistence_result(
+                format_args!("persist order {client_order_id}"),
+                database.add_order(&order.borrow(), client_id),
+            )?;
+            // TODO: Implement
+            // if self.config.snapshot_orders {
+            //     database.snapshot_order_state(order)?;
+            // }
+        }
+
+        Ok(())
+    }
+
+    fn insert_order(
+        &mut self,
+        order: OrderAny,
+        position_id: Option<PositionId>,
+        client_id: Option<ClientId>,
+        replace_existing: bool,
+    ) -> anyhow::Result<SharedCell<OrderAny>> {
         let instrument_id = order.instrument_id();
         let venue = instrument_id.venue;
         let client_order_id = order.client_order_id();
@@ -3146,20 +2907,13 @@ impl Cache {
         log::debug!("Adding {order:?}");
 
         let old_order_cell = self.orders.get(&client_order_id).cloned();
-        let replacing = old_order_cell.is_some();
+        self.index_order_venue_ids(&order, old_order_cell.is_some())?;
         if let Some(old_order_cell) = &old_order_cell {
-            self.reindex_replaced_order(old_order_cell, &order, position_id)?;
+            self.clear_replaced_order_indexes(old_order_cell, &order, position_id);
         }
 
         self.index.orders.insert(client_order_id);
-
-        if order.is_active_local() {
-            self.index.orders_active_local.insert(client_order_id);
-        }
-
-        if order.emulation_trigger().is_some() && (!replacing || !order.is_closed()) {
-            self.index.orders_emulated.insert(client_order_id);
-        }
+        Self::index_order_status(&mut self.index, &order);
 
         self.index
             .order_strategy
@@ -3229,105 +2983,92 @@ impl Cache {
 
         // Reuse the existing cell on replace so the canonical entry stays in place
         // rather than orphaning a stale cell.
-        let order_cell = if let Some(order_cell) = self.orders.get(&client_order_id) {
+        let order_cell = if let Some(order_cell) = old_order_cell {
             *order_cell.borrow_mut() = order;
-            order_cell.clone()
+            order_cell
         } else {
             let order_cell = SharedCell::new(order);
             self.orders.insert(client_order_id, order_cell.clone());
             order_cell
         };
 
-        if let Some(position_id) = position_id {
-            self.persist_position_id(&position_id, &client_order_id)?;
+        Ok(order_cell)
+    }
+
+    fn index_order_venue_ids(&mut self, order: &OrderAny, replacing: bool) -> anyhow::Result<()> {
+        let client_order_id = order.client_order_id();
+        let current_venue_order_id = order.venue_order_id();
+        let venue_order_ids = order.venue_order_ids();
+        for venue_order_id in &venue_order_ids {
+            self.validate_venue_order_id_ownership(&client_order_id, venue_order_id)?;
         }
 
-        if let Some(database) = &mut self.database {
-            database.add_order(&order_cell.borrow(), client_id)?;
-            // TODO: Implement
-            // if self.config.snapshot_orders {
-            //     database.snapshot_order_state(order)?;
-            // }
+        if let Some(venue_order_id) = current_venue_order_id {
+            self.add_venue_order_id(&client_order_id, &venue_order_id, true)?;
+        } else if replacing {
+            self.index.client_order_ids.remove(&client_order_id);
+        }
+
+        for venue_order_id in venue_order_ids {
+            self.index
+                .venue_order_ids
+                .insert(*venue_order_id, client_order_id);
         }
 
         Ok(())
     }
 
-    fn reindex_replaced_order(
+    fn clear_replaced_order_indexes(
         &mut self,
         old_order_cell: &SharedCell<OrderAny>,
         order: &OrderAny,
         position_id: Option<PositionId>,
-    ) -> anyhow::Result<()> {
+    ) {
         let client_order_id = order.client_order_id();
-        let current_venue_order_id = order.venue_order_id();
-        let venue_order_ids = order.venue_order_ids();
+        let old_order = old_order_cell.borrow();
 
-        if let Some(venue_order_id) = current_venue_order_id {
-            self.validate_venue_order_id_ownership(&client_order_id, &venue_order_id)?;
+        if let Some(position_id) = position_id {
+            Self::remove_replaced_order_position_memberships(
+                &mut self.index,
+                &self.positions,
+                &old_order,
+                position_id,
+            );
         }
 
-        for venue_order_id in &venue_order_ids {
-            if current_venue_order_id == Some(**venue_order_id) {
-                continue;
-            }
-
-            self.validate_venue_order_id_ownership(&client_order_id, venue_order_id)?;
-        }
-
-        {
-            let old_order = old_order_cell.borrow();
-
-            if let Some(position_id) = position_id {
-                Self::remove_replaced_order_position_memberships(
-                    &mut self.index,
-                    &self.positions,
-                    &old_order,
-                    position_id,
-                );
-            }
-
-            Self::remove_replaced_order_filter_memberships(&mut self.index, &old_order, order);
-        }
+        Self::remove_replaced_order_filter_memberships(&mut self.index, &old_order, order);
 
         self.index.orders_active_local.remove(&client_order_id);
         self.index.orders_open.remove(&client_order_id);
         self.index.orders_closed.remove(&client_order_id);
         self.index.orders_emulated.remove(&client_order_id);
         self.index.orders_inflight.remove(&client_order_id);
+        if order.is_closed() {
+            self.index.orders_pending_cancel.remove(&client_order_id);
+        }
+    }
+
+    fn index_order_status(index: &mut CacheIndex, order: &OrderAny) {
+        let client_order_id = order.client_order_id();
+        if order.is_active_local() {
+            index.orders_active_local.insert(client_order_id);
+        }
+
         if order.is_open() {
-            self.index.orders_open.insert(client_order_id);
+            index.orders_open.insert(client_order_id);
         }
 
         if order.is_closed() {
-            self.index.orders_pending_cancel.remove(&client_order_id);
-            self.index.orders_closed.insert(client_order_id);
+            index.orders_closed.insert(client_order_id);
+        }
+
+        if order.emulation_trigger().is_some() && !order.is_closed() {
+            index.orders_emulated.insert(client_order_id);
         }
 
         if order.is_inflight() {
-            self.index.orders_inflight.insert(client_order_id);
+            index.orders_inflight.insert(client_order_id);
         }
-
-        self.index.client_order_ids.remove(&client_order_id);
-
-        if let Some(venue_order_id) = current_venue_order_id {
-            self.index
-                .client_order_ids
-                .insert(client_order_id, venue_order_id);
-            self.index
-                .venue_order_ids
-                .insert(venue_order_id, client_order_id);
-        }
-
-        for venue_order_id in venue_order_ids {
-            if current_venue_order_id != Some(*venue_order_id) {
-                self.index
-                    .venue_order_ids
-                    .insert(*venue_order_id, client_order_id);
-            }
-        }
-
-        Ok(())
     }
 
     fn remove_replaced_order_filter_memberships(
@@ -3342,13 +3083,13 @@ impl Cache {
         let old_strategy_id = old_order.strategy_id();
 
         if old_venue != new_instrument_id.venue
-            && Self::remove_order_from_bucket(&mut index.venue_orders, &old_venue, &client_order_id)
+            && Self::remove_from_bucket(&mut index.venue_orders, &old_venue, &client_order_id)
         {
             index.venue_orders.remove(&old_venue);
         }
 
         if old_instrument_id != new_instrument_id {
-            let became_empty = Self::remove_order_from_bucket(
+            let became_empty = Self::remove_from_bucket(
                 &mut index.instrument_orders,
                 &old_instrument_id,
                 &client_order_id,
@@ -3364,7 +3105,7 @@ impl Cache {
         }
 
         if old_strategy_id != replacement.strategy_id() {
-            let became_empty = Self::remove_order_from_bucket(
+            let became_empty = Self::remove_from_bucket(
                 &mut index.strategy_orders,
                 &old_strategy_id,
                 &client_order_id,
@@ -3382,18 +3123,14 @@ impl Cache {
 
         if let Some(account_id) = old_order.account_id()
             && Some(account_id) != replacement.account_id()
-            && Self::remove_order_from_bucket(
-                &mut index.account_orders,
-                &account_id,
-                &client_order_id,
-            )
+            && Self::remove_from_bucket(&mut index.account_orders, &account_id, &client_order_id)
         {
             index.account_orders.remove(&account_id);
         }
 
         if let Some(exec_algorithm_id) = old_order.exec_algorithm_id()
             && Some(exec_algorithm_id) != replacement.exec_algorithm_id()
-            && Self::remove_order_from_bucket(
+            && Self::remove_from_bucket(
                 &mut index.exec_algorithm_orders,
                 &exec_algorithm_id,
                 &client_order_id,
@@ -3405,7 +3142,7 @@ impl Cache {
 
         if let Some(exec_spawn_id) = old_order.exec_spawn_id()
             && Some(exec_spawn_id) != replacement.exec_spawn_id()
-            && Self::remove_order_from_bucket(
+            && Self::remove_from_bucket(
                 &mut index.exec_spawn_orders,
                 &exec_spawn_id,
                 &client_order_id,
@@ -3469,30 +3206,28 @@ impl Cache {
 
         index.position_orders.remove(&old_position_id);
         if let Some(strategy_id) = index.position_strategy.remove(&old_position_id)
-            && let Some(strategy_positions) = index.strategy_positions.get_mut(&strategy_id)
+            && Self::remove_from_bucket(
+                &mut index.strategy_positions,
+                &strategy_id,
+                &old_position_id,
+            )
         {
-            strategy_positions.remove(&old_position_id);
-            if strategy_positions.is_empty() {
-                index.strategy_positions.remove(&strategy_id);
-            }
+            index.strategy_positions.remove(&strategy_id);
         }
 
-        if let Some(venue_positions) = index.venue_positions.get_mut(&old_venue) {
-            venue_positions.remove(&old_position_id);
-            if venue_positions.is_empty() {
-                index.venue_positions.remove(&old_venue);
-            }
+        if Self::remove_from_bucket(&mut index.venue_positions, &old_venue, &old_position_id) {
+            index.venue_positions.remove(&old_venue);
         }
     }
 
-    fn remove_order_from_bucket<K: Eq + std::hash::Hash>(
-        buckets: &mut AHashMap<K, AHashSet<ClientOrderId>>,
+    fn remove_from_bucket<K: Eq + std::hash::Hash, V: Eq + std::hash::Hash>(
+        buckets: &mut AHashMap<K, AHashSet<V>>,
         key: &K,
-        client_order_id: &ClientOrderId,
+        member: &V,
     ) -> bool {
-        buckets.get_mut(key).is_some_and(|orders| {
-            orders.remove(client_order_id);
-            orders.is_empty()
+        buckets.get_mut(key).is_some_and(|members| {
+            members.remove(member);
+            members.is_empty()
         })
     }
 
@@ -3500,20 +3235,23 @@ impl Cache {
     ///
     /// Claims are write-once: an unclaimed order is assigned to `client_id`, a matching existing
     /// claim is idempotent, and a conflicting claim is rejected. The complete batch is validated
-    /// and its persistence command is successfully enqueued before any in-memory index is
-    /// changed.
+    /// before any in-memory index is changed.
+    ///
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if an order is not cached, an order is already claimed by another client,
-    /// the same order has conflicting claims in the batch, or persistence cannot be enqueued.
+    /// Returns an error if:
+    /// - An order is missing from the cache.
+    /// - The batch requests conflicting clients for the same order.
+    /// - An existing claim names another client.
+    /// - The backing reports a DeFi currency integrity error.
     pub fn claim_order_clients(
         &mut self,
         claims: &[(ClientOrderId, ClientId)],
     ) -> anyhow::Result<()> {
         let mut requested = AHashMap::with_capacity(claims.len());
         let mut ordered_claims = Vec::with_capacity(claims.len());
-
         for (client_order_id, client_id) in claims {
             if let Some(existing_client_id) = requested.get(client_order_id) {
                 if existing_client_id != client_id {
@@ -3522,6 +3260,7 @@ impl Cache {
                          {existing_client_id} and {client_id}"
                     );
                 }
+
                 continue;
             }
 
@@ -3552,7 +3291,10 @@ impl Cache {
         }
 
         if let Some(database) = &self.database {
-            database.index_order_clients(&pending_claims)?;
+            handle_persistence_result(
+                "persist execution client claims",
+                database.index_order_clients(&pending_claims),
+            )?;
         }
 
         for (client_order_id, client_id) in pending_claims {
@@ -3587,11 +3329,11 @@ impl Cache {
     /// A cached `EXTERNAL` position retains its ownership when an order from another strategy
     /// is linked to it. Otherwise, the supplied `strategy_id` applies.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if indexing position ID in the backing database fails. The complete index
-    /// operation is committed to memory before persistence is attempted, so a persistence error
-    /// leaves the cache internally consistent.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn add_position_id(
         &mut self,
         position_id: &PositionId,
@@ -3610,15 +3352,44 @@ impl Cache {
         client_order_id: &ClientOrderId,
         strategy_id: &StrategyId,
     ) {
-        self.index
-            .order_position
-            .insert(*client_order_id, *position_id);
         self.index_position(position_id, venue, strategy_id);
-        self.index
-            .position_orders
-            .entry(*position_id)
-            .or_default()
-            .insert(*client_order_id);
+        self.index_order_position(client_order_id, Some(*position_id));
+    }
+
+    fn index_order_position(
+        &mut self,
+        client_order_id: &ClientOrderId,
+        position_id: Option<PositionId>,
+    ) {
+        let old_position_id = match position_id {
+            Some(position_id) => self
+                .index
+                .order_position
+                .insert(*client_order_id, position_id),
+            None => self.index.order_position.remove(client_order_id),
+        };
+
+        if let Some(old_position_id) = old_position_id
+            && Some(old_position_id) != position_id
+            && let Some(orders) = self.index.position_orders.get_mut(&old_position_id)
+            && self.positions.get(&old_position_id).is_none_or(|position| {
+                position
+                    .borrow()
+                    .events
+                    .iter()
+                    .all(|fill| fill.client_order_id != *client_order_id)
+            })
+        {
+            orders.remove(client_order_id);
+        }
+
+        if let Some(position_id) = position_id {
+            self.index
+                .position_orders
+                .entry(position_id)
+                .or_default()
+                .insert(*client_order_id);
+        }
     }
 
     fn persist_position_id(
@@ -3627,7 +3398,10 @@ impl Cache {
         client_order_id: &ClientOrderId,
     ) -> anyhow::Result<()> {
         if let Some(database) = &mut self.database {
-            database.index_order_position(*client_order_id, *position_id)?;
+            handle_persistence_result(
+                format_args!("persist order position {client_order_id}"),
+                database.index_order_position(*client_order_id, *position_id),
+            )?;
         }
 
         Ok(())
@@ -3684,23 +3458,29 @@ impl Cache {
             if parent.contingency_type() != Some(ContingencyType::Oto) {
                 continue;
             }
+
             let Some(parent_position_id) = parent.position_id() else {
                 continue;
             };
+
+            if self.snapshot_position_conflicts(&parent, parent_position_id) {
+                continue;
+            }
+
             let Some(linked_order_ids) = parent.linked_order_ids() else {
                 continue;
             };
 
             for client_order_id in linked_order_ids {
-                match self.orders.get(client_order_id) {
-                    None => {
-                        log::error!("Contingency order {client_order_id} not found");
-                    }
-                    Some(contingent_order_cell) => {
-                        if contingent_order_cell.borrow().position_id().is_none() {
-                            assignments.push((parent_position_id, *client_order_id));
-                        }
-                    }
+                let Some(contingent_order_cell) = self.orders.get(client_order_id) else {
+                    log::error!("Contingency order {client_order_id} not found");
+                    continue;
+                };
+
+                if !self.index.order_position.contains_key(client_order_id)
+                    && contingent_order_cell.borrow().position_id().is_none()
+                {
+                    assignments.push((parent_position_id, *client_order_id));
                 }
             }
         }
@@ -3714,8 +3494,7 @@ impl Cache {
                 continue;
             };
 
-            // Re-indexing through `add_position_id` also replays the database write, making the
-            // recovered assignment durable across another restart.
+            // Re-indexing through `add_position_id` also retries the best-effort backing write
             if let Err(e) =
                 self.add_position_id(&position_id, &venue, &client_order_id, &strategy_id)
             {
@@ -3726,14 +3505,15 @@ impl Cache {
 
     /// Adds the `position` to the cache.
     ///
-    /// For [`OmsType::Unspecified`], IDs matching `{instrument_id}-{strategy_id}` resolve to
-    /// [`OmsType::Netting`]. Other IDs retain the supplied OMS type.
+    /// With [`OmsType::Unspecified`], the cache infers [`OmsType::Netting`] for IDs matching
+    /// `{instrument_id}-{strategy_id}` or the account-scoped EXTERNAL NETTING ID.
+    ///
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if persisting the position to the backing database fails. After
-    /// serialization succeeds, the complete operation is committed to memory before persistence
-    /// is attempted, so a persistence error leaves the cache internally consistent.
+    /// Returns an error if validating or serializing the position metadata fails, or the backing
+    /// reports a DeFi currency integrity error.
     pub fn add_position(&mut self, position: &Position, oms_type: OmsType) -> anyhow::Result<()> {
         self.add_position_inner(position.clone(), oms_type, true, false)
     }
@@ -3742,11 +3522,12 @@ impl Cache {
     ///
     /// Resolves unspecified OMS types as [`Self::add_position`] does.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if persisting the position to the backing database fails. After
-    /// serialization succeeds, the complete operation is committed to memory before persistence
-    /// is attempted, so a persistence error leaves the cache internally consistent.
+    /// Returns an error if validating or serializing the position metadata fails, or the backing
+    /// reports a DeFi currency integrity error.
     pub fn add_position_without_order(
         &mut self,
         position: &Position,
@@ -3764,9 +3545,12 @@ impl Cache {
     ///
     /// Resolves unspecified OMS types as [`Self::add_position`] does.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if validating or persisting the position fails.
+    /// Returns an error if validating or serializing the position metadata fails, or the backing
+    /// reports a DeFi currency integrity error.
     pub fn replace_position(
         &mut self,
         position: &Position,
@@ -3808,9 +3592,24 @@ impl Cache {
         // transfer and the swap share one borrow, so a failure above cannot strip the prior.
         let position_cell = if let Some(position_cell) = self.positions.get(&position_id).cloned() {
             let mut prior = position_cell.borrow_mut();
+            if prior.instrument_id != instrument_id {
+                self.index.position_pnl_bounds.clear();
+            }
+
+            if prior.account_id != account_id
+                && Self::remove_from_bucket(
+                    &mut self.index.account_positions,
+                    &prior.account_id,
+                    &position_id,
+                )
+            {
+                self.index.account_positions.remove(&prior.account_id);
+            }
+
             if carry_replay_state {
                 position.transfer_replay_state_from(&mut prior);
             }
+
             *prior = position;
             drop(prior);
             position_cell
@@ -3822,7 +3621,6 @@ impl Cache {
 
         self.index.position_oms.insert(position_id, oms_type);
         self.index.positions.insert(position_id);
-        self.refresh_position_indexes(&position_cell.borrow());
         self.index.strategies.insert(strategy_id);
         self.index.strategy_orders.entry(strategy_id).or_default();
 
@@ -3855,16 +3653,20 @@ impl Cache {
             .entry(account_id)
             .or_default()
             .insert(position_id);
+        self.refresh_position_indexes(&position_cell.borrow());
 
         log::debug!("Adding general {key}");
-        self.general.insert(key.clone(), value.clone());
+        self.general.insert(key, value);
 
         if index_order {
             self.persist_position_id(&position_id, &opening_order_id)?;
         }
 
         if let Some(database) = &mut self.database {
-            database.add_position(&position_cell.borrow())?;
+            handle_persistence_result(
+                format_args!("persist position {position_id}"),
+                database.add_position_with_oms(&position_cell.borrow(), oms_type),
+            )?;
             // TODO: Implement position snapshots
             // if self.snapshot_positions {
             //     database.snapshot_position_state(
@@ -3873,7 +3675,6 @@ impl Cache {
             //         self.calculate_unrealized_pnl(&position),
             //     )?;
             // }
-            database.add(key, value)?;
         }
 
         Ok(())
@@ -3884,9 +3685,12 @@ impl Cache {
     /// Reuses the existing cell when present so any held [`AccountRef`] handles continue to point
     /// at the canonical entry; only inserts a new cell when the account is unknown.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if updating the account in the database fails.
+    /// Returns an error if a referenced currency conflicts with existing state or the backing
+    /// reports a DeFi currency integrity error.
     pub fn update_account(&mut self, account: &AccountAny) -> anyhow::Result<()> {
         let account_id = account.id();
         match self.accounts.get(&account_id) {
@@ -3900,8 +3704,12 @@ impl Cache {
         self.add_account_currencies(account)?;
 
         if let Some(database) = &mut self.database {
-            database.update_account(account)?;
+            handle_persistence_result(
+                format_args!("persist account {account_id}"),
+                database.update_account(account),
+            )?;
         }
+
         Ok(())
     }
 
@@ -3919,7 +3727,6 @@ impl Cache {
     pub fn take_account(&mut self, account_id: &AccountId) -> Option<AccountAny> {
         let cell = self.accounts.remove(account_id)?;
         let rc: Rc<RefCell<AccountAny>> = cell.into();
-
         match Rc::try_unwrap(rc) {
             Ok(cell) => Some(cell.into_inner()),
             Err(rc) => {
@@ -3946,17 +3753,18 @@ impl Cache {
 
     /// Updates the `account` in the cache, taking ownership of the updated account.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if updating the account in the database fails.
+    /// Returns an error if the account is missing after insertion, a currency conflicts with
+    /// existing state, or the backing reports a DeFi currency integrity error.
     pub fn update_account_owned(&mut self, account: AccountAny) -> anyhow::Result<()> {
         let account_id = account.id();
-        // The in-memory account is updated before anything can fail, so a database failure while
-        // saving its currencies never drops an account the caller has taken out of the cache.
+        // Retain an account taken out by the caller even if a referenced currency fails validation
         let currencies: Vec<Currency> = account
             .last_event()
-            .map(|state| Self::state_currencies(&state).collect())
-            .unwrap_or_default();
+            .map_or_default(|state| Self::state_currencies(&state).collect());
         self.cache_account_owned(account);
 
         for currency in currencies {
@@ -3967,8 +3775,13 @@ impl Cache {
             let Some(account_cell) = self.accounts.get(&account_id) else {
                 anyhow::bail!("Account {account_id} not found after cache update");
             };
-            database.update_account(&account_cell.borrow())?;
+
+            handle_persistence_result(
+                format_args!("persist account {account_id}"),
+                database.update_account(&account_cell.borrow()),
+            )?;
         }
+
         Ok(())
     }
 
@@ -3978,9 +3791,12 @@ impl Cache {
     /// history on the hot path; long-running sessions accumulate many events
     /// per account, so a snapshot-clone here would be O(history) per update.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if applying or persisting the account state fails.
+    /// Returns an error if the account rejects the event, a currency conflicts with existing state,
+    /// or the backing reports a DeFi currency integrity error.
     pub fn update_account_state(&mut self, event: &AccountState) -> anyhow::Result<()> {
         let Some(cell) = self.accounts.get(&event.account_id) else {
             return self.add_account(
@@ -3988,8 +3804,7 @@ impl Cache {
             );
         };
 
-        // The event is applied before anything can fail, so a database failure while saving its
-        // currencies leaves the in-memory account current.
+        // Keep the account current even if a referenced currency subsequently fails validation
         cell.borrow_mut().apply(event.clone())?;
 
         // The event carries every currency the account references after it, so the account
@@ -4003,8 +3818,12 @@ impl Cache {
         };
 
         if let Some(database) = &mut self.database {
-            database.update_account(&cell.borrow())?;
+            handle_persistence_result(
+                format_args!("persist account {}", event.account_id),
+                database.update_account(&cell.borrow()),
+            )?;
         }
+
         Ok(())
     }
 
@@ -4013,35 +3832,93 @@ impl Cache {
     /// Prefer [`Self::update_order`] for lifecycle state changes. Use this only for order state
     /// that is not represented by [`OrderEventAny`].
     ///
+    /// A snapshot position ID change updates the link to a cached position.
+    /// The prior position retains any link backed by the order's fills.
+    ///
+    /// Virtual HEDGING flips use the route established by fill history. Incomplete or ambiguous
+    /// flip history clears the forward link.
+    ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if validation or persistence fails. After validation succeeds, the
-    /// canonical order is committed to memory before its indexes and database are refreshed, so a
-    /// persistence error leaves the cache internally consistent.
+    /// Returns an error if validating the replacement or its index ownership fails, or the backing
+    /// reports a DeFi currency integrity error.
     pub fn replace_order(&mut self, order: &OrderAny) -> anyhow::Result<()> {
         let client_order_id = order.client_order_id();
         if let Some(venue_order_id) = order.venue_order_id() {
             self.validate_venue_order_id_ownership(&client_order_id, &venue_order_id)?;
         }
 
-        match self.orders.get(&client_order_id) {
+        let (prior_position_id, prior_venue) = match self.orders.get(&client_order_id) {
             // Reuse the existing cell so the canonical entry stays in place rather than
             // orphaning a stale cell.
-            Some(order_cell) => *order_cell.borrow_mut() = order.clone(),
+            Some(order_cell) => {
+                let mut cached = order_cell.borrow_mut();
+                let prior_position_id = cached.position_id();
+                let prior_venue = cached.instrument_id().venue;
+                *cached = order.clone();
+                (prior_position_id, prior_venue)
+            }
             None => {
                 self.orders
                     .insert(client_order_id, SharedCell::new(order.clone()));
+                (None, order.instrument_id().venue)
             }
+        };
+
+        if let Some(position_id) = order.position_id()
+            && prior_position_id != Some(position_id)
+            && let Some(position_id) =
+                self.replacement_order_position_id(client_order_id, position_id)
+            && self.positions.contains_key(&position_id)
+        {
+            if let Some(prior_position_id) =
+                self.index.order_position.get(&client_order_id).copied()
+                && prior_position_id != position_id
+                && !self.positions.contains_key(&prior_position_id)
+            {
+                Self::remove_replaced_order_position_membership(
+                    &mut self.index,
+                    &self.positions,
+                    client_order_id,
+                    prior_position_id,
+                    prior_venue,
+                );
+            }
+
+            self.index_order_position(&client_order_id, Some(position_id));
         }
 
         self.refresh_order(order)
     }
 
+    fn replacement_order_position_id(
+        &mut self,
+        client_order_id: ClientOrderId,
+        snapshot_position_id: PositionId,
+    ) -> Option<PositionId> {
+        match self.hedging_flip_position_ids(client_order_id) {
+            Ok(Some([_, position_id])) => Some(position_id),
+            Ok(None) => Some(snapshot_position_id),
+            Err(e) => {
+                self.clear_invalid_hedging_position_link(client_order_id, &e);
+                None
+            }
+        }
+    }
+
     /// Updates the cached order by applying an event and refreshing derived cache state.
+    ///
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if the order is not found or rejects the event.
+    /// Returns an error if:
+    /// - The order is missing.
+    /// - The order rejects the event.
+    /// - The order claims another order's venue order ID.
+    /// - The backing reports a DeFi currency integrity error.
     pub fn update_order(&mut self, event: &OrderEventAny) -> anyhow::Result<OrderAny> {
         let event_client_order_id = event.client_order_id();
         let client_order_id = if self.order_exists(&event_client_order_id) {
@@ -4078,7 +3955,7 @@ impl Cache {
         *order_cell.borrow_mut() = snapshot.clone();
 
         if matches!(event, OrderEventAny::FillVoided(_)) {
-            self.reindex_hedging_position(client_order_id);
+            self.reindex_order_position_after_fill_void(client_order_id);
         }
 
         if let Err(e) = self.refresh_order(&snapshot) {
@@ -4086,6 +3963,79 @@ impl Cache {
         }
 
         Ok(snapshot)
+    }
+
+    /// Records runtime activation on the cached trailing stop and in backends that support it.
+    ///
+    /// Activation preserves lifecycle events. Ignores other order types and logs an error if the
+    /// order is missing.
+    pub fn store_trailing_stop_activation(
+        &mut self,
+        client_order_id: ClientOrderId,
+        activation_price: Price,
+    ) {
+        let Some(mut order) = self.order_mut(&client_order_id) else {
+            log::error!("Cannot store trailing stop activation: order {client_order_id} not found");
+            return;
+        };
+
+        let init_id = order.init_id();
+        let (price, is_activated) = match &mut *order {
+            OrderAny::TrailingStopMarket(order) => {
+                (&mut order.activation_price, &mut order.is_activated)
+            }
+            OrderAny::TrailingStopLimit(order) => {
+                (&mut order.activation_price, &mut order.is_activated)
+            }
+            _ => return,
+        };
+
+        *price = Some(activation_price);
+        *is_activated = true;
+        drop(order);
+
+        if let Some(database) = &self.database
+            && let Err(e) =
+                database.store_trailing_stop_activation(client_order_id, init_id, activation_price)
+        {
+            log::error!("Failed to persist trailing stop activation for {client_order_id}: {e:#}");
+        }
+    }
+
+    fn reindex_order_position_after_fill_void(&mut self, client_order_id: ClientOrderId) {
+        match self.recover_hedging_position_link(client_order_id) {
+            Ok(HedgingPositionLink::ProvenRoute { current, .. }) => {
+                self.index_hedging_destination(client_order_id, current);
+            }
+            Ok(HedgingPositionLink::NoFlip | HedgingPositionLink::RetainIndexedLink) => {}
+            Err(e) => self.clear_invalid_hedging_position_link(client_order_id, &e),
+        }
+    }
+
+    fn index_hedging_destination(
+        &mut self,
+        client_order_id: ClientOrderId,
+        position_id: PositionId,
+    ) {
+        let position = self
+            .position_ref(&position_id)
+            .expect("proven position is cached");
+        let venue = position.instrument_id.venue;
+        let strategy_id = position.strategy_id;
+        drop(position);
+
+        if let Err(e) = self.add_position_id(&position_id, &venue, &client_order_id, &strategy_id) {
+            log::error!("Failed to index virtual flip for order {client_order_id}: {e}");
+        }
+    }
+
+    fn clear_invalid_hedging_position_link(
+        &mut self,
+        client_order_id: ClientOrderId,
+        error: &anyhow::Error,
+    ) {
+        self.index_order_position(&client_order_id, None);
+        log::error!("Cannot index virtual flip for order {client_order_id}: {error}");
     }
 
     fn refresh_order(&mut self, order: &OrderAny) -> anyhow::Result<()> {
@@ -4099,6 +4049,7 @@ impl Cache {
                 if e.is::<VenueOrderIdOwnershipError>() {
                     return Err(e);
                 }
+
                 log::error!("Error indexing venue order ID in cache: {e}");
             }
         }
@@ -4156,7 +4107,10 @@ impl Cache {
         }
 
         if let Some(database) = &mut self.database {
-            database.update_order(order.last_event())?;
+            handle_persistence_result(
+                format_args!("persist order {}", order.client_order_id()),
+                database.update_order_from_state(order),
+            )?;
             // TODO: Implement order snapshots
             // if self.snapshot_orders {
             //     database.snapshot_order_state(order)?;
@@ -4190,21 +4144,29 @@ impl Cache {
     /// Reuses the existing cell so any held [`PositionRef`] handles continue to point at the
     /// canonical entry.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the position is not already held in the cache, or if updating the
-    /// position in the database fails.
+    /// Returns an error if the position is not already held in the cache or the backing reports a
+    /// DeFi currency integrity error.
     pub fn update_position(&mut self, position: &Position) -> anyhow::Result<()> {
         let Some(position_cell) = self.positions.get(&position.id).cloned() else {
             anyhow::bail!("Cannot update position {}: not found in cache", position.id);
         };
 
-        self.refresh_position_indexes(position);
+        if position_cell.borrow().instrument_id != position.instrument_id {
+            self.index.position_pnl_bounds.clear();
+        }
 
         *position_cell.borrow_mut() = position.clone();
+        self.refresh_position_indexes(position);
 
         if let Some(database) = &mut self.database {
-            database.update_position(position)?;
+            handle_persistence_result(
+                format_args!("persist position {}", position.id),
+                database.update_position(position),
+            )?;
             // TODO: Implement order snapshots
             // if self.snapshot_orders {
             //     database.snapshot_order_state(order)?;
@@ -4216,18 +4178,45 @@ impl Cache {
 
     /// Updates a cached position by applying an order fill in place.
     ///
-    /// Returns a transient copy of the updated state without stored history. The canonical cached
-    /// position retains its complete history. A fill without a position ID uses `position_id`.
+    /// Returns a history-free copy of the current state. An ignored fill leaves the canonical
+    /// position and its history unchanged, without updating indexes or persistence. A fill without
+    /// a position ID uses `position_id`.
+    ///
+    /// Ordinary persistence failures are logged; backing DeFi currency integrity errors propagate.
     ///
     /// # Errors
     ///
-    /// Returns an error if the position is not cached, the fill fails accounting validation,
-    /// or updating the position in the database fails.
+    /// Returns an error if the position is missing, the fill fails accounting validation, or the
+    /// backing reports a DeFi currency integrity error.
     pub fn update_position_from_fill(
         &mut self,
         position_id: PositionId,
         fill: &OrderFilled,
     ) -> anyhow::Result<Position> {
+        match self.update_position_from_fill_if_applied(position_id, fill)? {
+            Some(position) => Ok(position),
+            None => self
+                .position(&position_id)
+                .map(|position| position.clone_without_events())
+                .ok_or_else(|| {
+                    anyhow::anyhow!("Position {position_id} missing after ignored fill")
+                }),
+        }
+    }
+
+    /// Applies a fill, updating persistence and indexes only if the position changed.
+    ///
+    /// Returns a history-free copy on application or `None` for an ignored fill.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the position is missing, the fill fails validation, or the backing
+    /// reports a DeFi currency integrity error.
+    pub fn update_position_from_fill_if_applied(
+        &mut self,
+        position_id: PositionId,
+        fill: &OrderFilled,
+    ) -> anyhow::Result<Option<Position>> {
         let Some(position_cell) = self.positions.get(&position_id).cloned() else {
             anyhow::bail!("Cannot update position {position_id}: not found in cache");
         };
@@ -4243,29 +4232,37 @@ impl Cache {
 
         let position = {
             let mut position = position_cell.borrow_mut();
-            position.try_apply(fill)?;
+            if position.try_apply_with_outcome(fill)? == PositionFillOutcome::Ignored {
+                return Ok(None);
+            }
+
             position.clone_without_events()
         };
 
         self.refresh_position_indexes(&position);
 
         if let Some(database) = &mut self.database {
-            database.update_position(&position_cell.borrow())?;
+            handle_persistence_result(
+                format_args!("persist position {position_id}"),
+                database.update_position(&position_cell.borrow()),
+            )?;
         }
 
-        Ok(position)
+        Ok(Some(position))
     }
 
     /// Updates a cached position by applying an adjustment in place.
     ///
-    /// The canonical cached position retains its complete history. As with
-    /// [`Self::update_position_from_fill`], a failed database update leaves the adjustment
-    /// applied; callers that need to roll back use [`Self::revert_position_adjustment`].
+    /// The canonical cached position retains its complete history. A backing integrity rejection
+    /// leaves the adjustment applied. Use [`Self::revert_position_adjustment`] to undo the adjustment
+    /// after that rejection or a later settlement failure.
+    ///
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if the position is not already held in the cache, or if updating the
-    /// position in the database fails.
+    /// Returns an error if the position is missing, the adjustment fails validation, or the backing
+    /// reports a DeFi currency integrity error.
     pub fn update_position_from_adjustment(
         &mut self,
         position_id: PositionId,
@@ -4279,7 +4276,10 @@ impl Cache {
         self.refresh_position_indexes(&position_cell.borrow());
 
         if let Some(database) = &mut self.database {
-            database.update_position(&position_cell.borrow())?;
+            handle_persistence_result(
+                format_args!("persist position {position_id}"),
+                database.update_position(&position_cell.borrow()),
+            )?;
         }
 
         Ok(())
@@ -4290,11 +4290,12 @@ impl Cache {
     /// Restores the position state from `prior`, the snapshot taken before the adjustment was
     /// applied, then refreshes the position indexes and persists the restored position.
     ///
+    /// Persistence failures are logged without failing the operation.
+    ///
     /// # Errors
     ///
-    /// Returns an error if the position is not held in the cache, if `prior` cannot revert its
-    /// last adjustment (see [`Position::revert_last_adjustment`]), or if updating the position in
-    /// the database fails.
+    /// Returns an error if the position is missing, the adjustment cannot be reverted, or the backing
+    /// reports a DeFi currency integrity error.
     pub fn revert_position_adjustment(&mut self, prior: &Position) -> anyhow::Result<()> {
         let Some(position_cell) = self.positions.get(&prior.id).cloned() else {
             anyhow::bail!("Cannot revert position {}: not found in cache", prior.id);
@@ -4304,7 +4305,10 @@ impl Cache {
         self.refresh_position_indexes(&position_cell.borrow());
 
         if let Some(database) = &mut self.database {
-            database.update_position(&position_cell.borrow())?;
+            handle_persistence_result(
+                format_args!("persist position {}", prior.id),
+                database.update_position(&position_cell.borrow()),
+            )?;
         }
 
         Ok(())
@@ -4313,14 +4317,14 @@ impl Cache {
     /// Updates a cached position by applying an authoritative instrument close in place.
     ///
     /// Returns a transient copy of the settled state without stored history. The canonical cached
-    /// position retains its complete history, including the close. A failed database update is
-    /// logged rather than returned, because the cached position has already settled and callers
-    /// still need its settled state.
+    /// position retains its complete history, including the close. Ordinary persistence failures
+    /// are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if the position is not already held in the cache or the close cannot be
-    /// applied. An error leaves the position unchanged.
+    /// Returns an error if the position is missing, the close cannot be applied, or the backing
+    /// reports a DeFi currency integrity error.
+    /// A missing position or invalid close leaves the cache unchanged.
     pub fn update_position_from_instrument_close(
         &mut self,
         position_id: PositionId,
@@ -4338,16 +4342,18 @@ impl Cache {
 
         self.refresh_position_indexes(&position);
 
-        if let Some(database) = &mut self.database
-            && let Err(e) = database.update_position(&position_cell.borrow())
-        {
-            log::error!("Failed to persist settled position {position_id}: {e}");
+        if let Some(database) = &mut self.database {
+            handle_persistence_result(
+                format_args!("persist instrument close for position {position_id}"),
+                database.update_position(&position_cell.borrow()),
+            )?;
         }
 
         Ok(position)
     }
 
     fn refresh_position_indexes(&mut self, position: &Position) {
+        self.refresh_position_pnl_bound(position);
         if position.is_open() {
             self.index.positions_open.insert(position.id);
             self.index.positions_closed.remove(&position.id);
@@ -4363,11 +4369,59 @@ impl Cache {
         self.index.position_oms.get(position_id).copied()
     }
 
+    /// Resolves the automatic EXTERNAL NETTING position for an instrument and account.
+    ///
+    /// Reuses the account's legacy position when possible. Returns `None` when the destination
+    /// is ambiguous or a conflicting position prevents use of the account-scoped ID.
+    #[must_use]
+    pub fn external_netting_position_id(
+        &self,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+    ) -> Option<PositionId> {
+        let matches = |position: &Position| {
+            self.matches_external_netting_position(position, instrument_id, account_id)
+        };
+
+        let legacy_id = legacy_external_netting_position_id(instrument_id);
+        let legacy = self
+            .position_ref(&legacy_id)
+            .filter(|position| matches(position));
+        let scoped_id = external_netting_position_id(instrument_id, account_id);
+        if let Some(scoped) = self.position_ref(&scoped_id) {
+            if !matches(&scoped) {
+                return legacy.map(|position| position.id);
+            }
+
+            if scoped.is_open() {
+                return legacy
+                    .is_none_or(|position| position.is_closed())
+                    .then_some(scoped_id);
+            }
+        }
+
+        Some(legacy.map_or(scoped_id, |position| position.id))
+    }
+
+    fn matches_external_netting_position(
+        &self,
+        position: &Position,
+        instrument_id: InstrumentId,
+        account_id: AccountId,
+    ) -> bool {
+        position.account_id == account_id
+            && position.instrument_id == instrument_id
+            && position.strategy_id.is_external()
+            && self.oms_type(&position.id) == Some(OmsType::Netting)
+    }
+
     /// Snapshots the `order` state in the database.
+    ///
+    /// Persistence failures are logged without failing the operation.
     ///
     /// # Errors
     ///
-    /// Returns an error if snapshotting the order state fails.
+    /// Returns an error if the backing reports a DeFi currency integrity error.
     pub fn snapshot_order_state(&self, order: &OrderAny) -> anyhow::Result<()> {
         let Some(database) = &self.database else {
             log::warn!(
@@ -4377,7 +4431,10 @@ impl Cache {
             return Ok(());
         };
 
-        database.snapshot_order_state(order)
+        handle_persistence_result(
+            format_args!("snapshot order {}", order.client_order_id()),
+            database.snapshot_order_state(order),
+        )
     }
 
     // -- IDENTIFIER QUERIES ----------------------------------------------------------------------
@@ -4631,7 +4688,6 @@ impl Cache {
                 sources.sort_unstable_by_key(|s| s.len());
                 let driver = sources[0];
                 let rest = &sources[1..];
-
                 driver
                     .iter()
                     .filter(|id| rest.iter().all(|s| s.contains(id)))
@@ -4666,7 +4722,6 @@ impl Cache {
                 sources.sort_unstable_by_key(|s| s.len());
                 let driver = sources[0];
                 let rest = &sources[1..];
-
                 driver
                     .iter()
                     .filter(|id| rest.iter().all(|s| s.contains(id)))
@@ -4701,7 +4756,6 @@ impl Cache {
                 sources.sort_unstable_by_key(|s| s.len());
                 let driver = sources[0];
                 let rest = &sources[1..];
-
                 driver
                     .iter()
                     .filter(|id| rest.iter().all(|s| s.contains(id)))
@@ -4730,7 +4784,6 @@ impl Cache {
                 sources.sort_unstable_by_key(|s| s.len());
                 let driver = sources[0];
                 let rest = &sources[1..];
-
                 driver
                     .iter()
                     .filter(|id| rest.iter().all(|s| s.contains(id)))
@@ -4771,7 +4824,6 @@ impl Cache {
                 .get(&client_order_id)
                 .unwrap_or_else(|| panic!("Order {client_order_id} not found"));
             let order = OrderRef::new(order_cell.borrow());
-
             if side.is_none_or(|side| side == order.order_side()) {
                 orders.push(order);
             }
@@ -4780,7 +4832,6 @@ impl Cache {
         // Sort so callers receive a deterministic Vec across runs; the
         // underlying ID sources are AHash-backed.
         let key = |order: &OrderRef<'_>| order.client_order_id();
-
         if orders.len() <= UNCACHED_SORT_MAX_LEN {
             orders.sort_by_key(key);
         } else {
@@ -4804,6 +4855,8 @@ impl Cache {
         position_ids: &AHashSet<PositionId>,
         side: Option<PositionSide>,
     ) -> Vec<PositionRef<'_>> {
+        const UNCACHED_SORT_MAX_LEN: usize = 32;
+
         let mut positions = Vec::new();
 
         for position_id in position_ids {
@@ -4812,7 +4865,6 @@ impl Cache {
                 .get(position_id)
                 .unwrap_or_else(|| panic!("Position {position_id} not found"));
             let position = PositionRef::new(position_cell.borrow());
-
             if side.is_none_or(|side| side == position.side) {
                 positions.push(position);
             }
@@ -4820,7 +4872,13 @@ impl Cache {
 
         // Sort so callers receive a deterministic Vec across runs; the
         // underlying position_ids set is AHash-backed.
-        positions.sort_by_key(|p| p.id);
+        let key = |position: &PositionRef<'_>| position.id;
+        if positions.len() <= UNCACHED_SORT_MAX_LEN {
+            positions.sort_by_key(key);
+        } else {
+            positions.sort_by_cached_key(key);
+        }
+
         positions
     }
 
@@ -5431,6 +5489,7 @@ impl Cache {
                 None => log::error!("Order {id} not found in cache for {context}"),
             }
         }
+
         orders
     }
 
@@ -6003,7 +6062,6 @@ impl Cache {
         account_id: Option<&AccountId>,
     ) -> Vec<&OrderList> {
         let mut order_lists = self.order_lists.values().collect::<Vec<&OrderList>>();
-
         if let Some(venue) = venue {
             order_lists.retain(|ol| &ol.instrument_id.venue == venue);
         }
@@ -6175,9 +6233,9 @@ impl Cache {
     /// that may re-enter the same position.
     #[must_use]
     pub fn position_mut(&mut self, position_id: &PositionId) -> Option<PositionRefMut<'_>> {
-        self.positions
-            .get(position_id)
-            .map(|position_cell| PositionRefMut::new(position_cell.borrow_mut()))
+        let position_cell = self.positions.get(position_id)?;
+        self.index.position_pnl_bounds.clear();
+        Some(PositionRefMut::new(position_cell.borrow_mut()))
     }
 
     /// Gets an owned copy of the position with the `position_id` (if found).
@@ -6231,12 +6289,36 @@ impl Cache {
         &self,
         client_order_id: ClientOrderId,
     ) -> anyhow::Result<Option<[PositionId; 2]>> {
+        Ok(
+            match self.replay_hedging_position_link(client_order_id, None)? {
+                HedgingPositionLink::ProvenRoute { previous, current } => Some([previous, current]),
+                HedgingPositionLink::NoFlip | HedgingPositionLink::RetainIndexedLink => None,
+            },
+        )
+    }
+
+    fn recover_hedging_position_link(
+        &self,
+        client_order_id: ClientOrderId,
+    ) -> anyhow::Result<HedgingPositionLink> {
+        let indexed_position_id = self.index.order_position.get(&client_order_id).copied();
+        self.replay_hedging_position_link(client_order_id, indexed_position_id)
+    }
+
+    fn replay_hedging_position_link(
+        &self,
+        client_order_id: ClientOrderId,
+        indexed_position_id: Option<PositionId>,
+    ) -> anyhow::Result<HedgingPositionLink> {
         let Some(order) = self.order_ref(&client_order_id) else {
-            return Ok(None);
+            return Ok(HedgingPositionLink::NoFlip);
         };
 
         let mut flip = None;
         let mut corrected_source = None;
+        let mut corrected_source_without_opening = None;
+        let mut link_with_missing_source = HedgingPositionLink::NoFlip;
+        let mut indexed_position_replay_valid = None;
 
         // Keep ordered fill checks linear in each position's replay history
         let mut replay_offsets = AHashMap::new();
@@ -6251,67 +6333,335 @@ impl Cache {
             };
 
             let source = self.position_ref(&source_id);
-            if source.is_some() && self.oms_type(&source_id) != Some(OmsType::Hedging) {
-                continue;
-            }
-
             if source.as_ref().is_some_and(|source| {
-                let offset = replay_offsets.entry(source_id).or_default();
-                Self::replay_contains_fill(&source.replay_events, fill, offset)
+                self.oms_type(&source_id) != Some(OmsType::Hedging) || {
+                    let offset = replay_offsets.entry(source_id).or_default();
+                    Self::replay_contains_fill(&source.replay_events, fill, offset)
+                }
             }) {
                 continue;
             }
 
             let closing = source.as_ref().and_then(|source| {
-                source
-                    .fill_fragments(client_order_id, fill.trade_id)
-                    .into_iter()
-                    .find(|fragment| {
-                        fragment.event_id == fill.event_id && fragment.last_qty < fill.last_qty
-                    })
-                    .map(|closing| (source, closing))
+                Self::hedging_closing_fragment(source, fill).map(|closing| (source, closing))
             });
 
             let Some((source, closing)) = closing else {
-                let has_opening = self
-                    .positions_refs(
-                        None,
-                        Some(&fill.instrument_id),
-                        Some(&fill.strategy_id),
-                        Some(&fill.account_id),
-                        None,
-                    )
-                    .iter()
-                    .any(|position| {
-                        position.id != source_id
-                            && position.id.is_virtual()
-                            && self.oms_type(&position.id) == Some(OmsType::Hedging)
-                            && position.replay_events.iter().any(|event| {
-                                matches!(event, PositionReplayEvent::Filled(opening)
-                                if opening.causation_id == Some(fill.event_id)
-                                    && opening.client_order_id == client_order_id
-                                    && opening.trade_id == fill.trade_id)
-                            })
-                    });
+                // Recover only if the surviving replay accounts for the order's fill voids
+                if source.is_none()
+                    && *indexed_position_replay_valid.get_or_insert_with(|| {
+                        indexed_position_id.is_some_and(|position_id| {
+                            self.position_replay_supports_hedging_link(&position_id, &order)
+                        })
+                    })
+                {
+                    link_with_missing_source = HedgingPositionLink::RetainIndexedLink;
+                    continue;
+                }
 
                 anyhow::ensure!(
-                    !has_opening,
+                    !self.has_hedging_flip_opening(fill, source_id),
                     "missing virtual flip source fragment for order {client_order_id}"
                 );
                 continue;
             };
 
-            let (positions, corrected_closing) =
-                self.hedging_flip_destination(fill, source, closing)?;
+            let (positions, corrected_closing) = match self
+                .hedging_flip_destination(fill, source, closing)?
+            {
+                Some((positions, corrected_closing)) => (Some(positions), corrected_closing),
+                None if indexed_position_id.is_some()
+                    && self.position_has_corrected_closing(source, &order, fill, closing) =>
+                {
+                    (None, true)
+                }
+                None => anyhow::bail!("missing virtual flip fragment for order {client_order_id}"),
+            };
+
             anyhow::ensure!(
-                flip.is_none() || corrected_source == Some(source.id),
+                (flip.is_none() && corrected_source_without_opening.is_none())
+                    || corrected_source == Some(source_id),
                 "ambiguous virtual flip history for order {client_order_id}"
             );
-            flip = Some(positions);
-            corrected_source = corrected_closing.then_some(source.id);
+            flip = positions;
+            corrected_source = corrected_closing.then_some(source_id);
+            corrected_source_without_opening = positions.is_none().then_some(source_id);
         }
 
-        Ok(flip)
+        // A recovered closing can lead into a proven later flip, or keep its own existing link
+        anyhow::ensure!(
+            corrected_source_without_opening.is_none()
+                || corrected_source_without_opening == indexed_position_id,
+            "missing virtual flip fragment for order {client_order_id}"
+        );
+        Ok(match flip {
+            Some([previous, current]) => HedgingPositionLink::ProvenRoute { previous, current },
+            None if corrected_source_without_opening.is_some() => {
+                HedgingPositionLink::RetainIndexedLink
+            }
+            None => link_with_missing_source,
+        })
+    }
+
+    fn position_replay_supports_hedging_link(
+        &self,
+        position_id: &PositionId,
+        order: &OrderAny,
+    ) -> bool {
+        position_id.is_virtual()
+            && self.oms_type(position_id) == Some(OmsType::Hedging)
+            && self.position_ref(position_id).is_some_and(|position| {
+                position
+                    .replay_events
+                    .iter()
+                    .find_map(|event| match event {
+                        PositionReplayEvent::Filled(fill)
+                            if fill.client_order_id == order.client_order_id() =>
+                        {
+                            Some(fill)
+                        }
+                        _ => None,
+                    })
+                    .is_some_and(|first_fill| {
+                        self.position_has_order_void_quantities(&position, order, first_fill)
+                    })
+            })
+    }
+
+    fn position_has_order_void_quantities(
+        &self,
+        position: &Position,
+        order: &OrderAny,
+        first_fill: &OrderFilled,
+    ) -> bool {
+        if order.voided_qty().is_zero() {
+            return true;
+        }
+
+        let events = order.events();
+
+        let void_quantities = Self::order_void_quantities(&events);
+
+        // Only fills before the causal opening can be attributed solely to the purged source
+        let fills_before_flip = first_fill.causation_id.and_then(|cause_id| {
+            events
+                .iter()
+                .enumerate()
+                .find_map(|(index, event)| match event {
+                    OrderEventAny::Filled(fill)
+                        if fill.event_id == cause_id && fill.trade_id == first_fill.trade_id =>
+                    {
+                        let source_id = fill
+                            .position_id
+                            .filter(|id| id.is_virtual() && !self.positions.contains_key(id))?;
+                        let closing_qty = fill.last_qty.checked_sub(first_fill.last_qty)?;
+                        let (_, opening) = fill
+                            .split_for_position_flip(
+                                closing_qty,
+                                Some(position.id),
+                                first_fill.event_id,
+                            )
+                            .ok()?;
+                        (opening == *first_fill).then_some((source_id, &events[..index]))
+                    }
+                    _ => None,
+                })
+        });
+
+        void_quantities.iter().all(|(trade_id, quantity)| {
+            let expected = if fills_before_flip.is_some() && *trade_id == first_fill.trade_id {
+                (*quantity).min(first_fill.last_qty)
+            } else {
+                *quantity
+            };
+
+            Self::position_voided_quantity(position, order.client_order_id(), *trade_id)
+                == Some(expected)
+                || fills_before_flip.is_some_and(|(source_id, events)| {
+                    events.iter().any(|event| {
+                        matches!(event, OrderEventAny::Filled(fill)
+                            if fill.trade_id == *trade_id && fill.position_id == Some(source_id))
+                    }) && position
+                        .fill_fragments(order.client_order_id(), *trade_id)
+                        .is_empty()
+                })
+        })
+    }
+
+    fn position_has_corrected_closing(
+        &self,
+        source: &Position,
+        order: &OrderAny,
+        fill: &OrderFilled,
+        closing: &OrderFilled,
+    ) -> bool {
+        let events = order.events();
+        let void_quantities = Self::order_void_quantities(&events);
+
+        let Some([closing_void, _]) = void_quantities
+            .get(&fill.trade_id)
+            .and_then(|quantity| Self::hedging_split_void_quantities(fill, closing, *quantity))
+        else {
+            return false;
+        };
+
+        if closing_void.is_zero()
+            || Self::position_voided_quantity(source, fill.client_order_id, fill.trade_id)
+                != Some(closing_void)
+        {
+            return false;
+        }
+
+        void_quantities
+            .into_iter()
+            .filter(|(trade_id, _)| *trade_id != fill.trade_id)
+            .all(|(trade_id, quantity)| {
+                events
+                    .iter()
+                    .find_map(|event| match event {
+                        OrderEventAny::Filled(fill) if fill.trade_id == trade_id => Some(fill),
+                        _ => None,
+                    })
+                    .is_some_and(|fill| self.positions_account_for_void(source, fill, quantity))
+            })
+    }
+
+    fn positions_account_for_void(
+        &self,
+        source: &Position,
+        fill: &OrderFilled,
+        quantity: Quantity,
+    ) -> bool {
+        let source_void =
+            Self::position_voided_quantity(source, fill.client_order_id, fill.trade_id);
+        if let Some(position_id) = fill.position_id.filter(|id| *id != source.id) {
+            return source
+                .fill_fragments(fill.client_order_id, fill.trade_id)
+                .is_empty()
+                && self.position_ref(&position_id).map_or_else(
+                    || position_id.is_virtual(),
+                    |position| {
+                        Self::position_voided_quantity(
+                            &position,
+                            fill.client_order_id,
+                            fill.trade_id,
+                        ) == Some(quantity)
+                            && position
+                                .fill_fragments(fill.client_order_id, fill.trade_id)
+                                .contains(&fill)
+                    },
+                );
+        }
+
+        let Some(closing) = Self::hedging_closing_fragment(source, fill) else {
+            return source_void == Some(quantity);
+        };
+
+        let Some([closing_void, opening_void]) =
+            Self::hedging_split_void_quantities(fill, closing, quantity)
+        else {
+            return false;
+        };
+
+        if source_void.map_or(!closing_void.is_zero(), |actual| actual != closing_void) {
+            return false;
+        }
+
+        let positions = match self.hedging_flip_destination(fill, source, closing) {
+            Ok(Some((positions, _))) => positions,
+            Ok(None) => return closing_void.non_zero(),
+            Err(_) => return false,
+        };
+
+        let destination_id = if positions[0] == source.id {
+            positions[1]
+        } else {
+            positions[0]
+        };
+
+        self.position_ref(&destination_id)
+            .is_some_and(|destination| {
+                Self::position_voided_quantity(&destination, fill.client_order_id, fill.trade_id)
+                    == Some(opening_void)
+            })
+    }
+
+    fn hedging_closing_fragment<'a>(
+        source: &'a Position,
+        fill: &OrderFilled,
+    ) -> Option<&'a OrderFilled> {
+        source
+            .fill_fragments(fill.client_order_id, fill.trade_id)
+            .into_iter()
+            .find(|fragment| {
+                fragment.event_id == fill.event_id && fragment.last_qty < fill.last_qty
+            })
+    }
+
+    fn hedging_split_void_quantities(
+        fill: &OrderFilled,
+        closing: &OrderFilled,
+        quantity: Quantity,
+    ) -> Option<[Quantity; 2]> {
+        let (expected_closing, opening) = fill
+            .split_for_position_flip(closing.last_qty, None, fill.event_id)
+            .ok()?;
+
+        if *closing != expected_closing {
+            return None;
+        }
+
+        // A correction consumes the opening fragment before reaching the closing fragment
+        let opening_void = quantity.min(opening.last_qty);
+        let closing_void = quantity.checked_sub(opening_void)?;
+        Some([closing_void, opening_void])
+    }
+
+    fn order_void_quantities(events: &[&OrderEventAny]) -> AHashMap<TradeId, Quantity> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::FillVoided(voided) => Some((voided.trade_id, voided.voided_qty)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn position_voided_quantity(
+        position: &Position,
+        client_order_id: ClientOrderId,
+        trade_id: TradeId,
+    ) -> Option<Quantity> {
+        position
+            .fill_voids
+            .iter()
+            .rev()
+            .find(|record| {
+                record.event.client_order_id == client_order_id && record.event.trade_id == trade_id
+            })
+            .map(|record| record.voided_qty)
+    }
+
+    fn has_hedging_flip_opening(&self, fill: &OrderFilled, source_id: PositionId) -> bool {
+        self.positions_refs(
+            None,
+            Some(&fill.instrument_id),
+            Some(&fill.strategy_id),
+            Some(&fill.account_id),
+            None,
+        )
+        .iter()
+        .any(|position| {
+            position.id != source_id
+                && position.id.is_virtual()
+                && self.oms_type(&position.id) == Some(OmsType::Hedging)
+                && position.replay_events.iter().any(|event| {
+                    matches!(event, PositionReplayEvent::Filled(opening)
+                    if opening.causation_id == Some(fill.event_id)
+                        && opening.client_order_id == fill.client_order_id
+                        && opening.trade_id == fill.trade_id)
+                })
+        })
     }
 
     fn replay_contains_fill(
@@ -6320,7 +6670,6 @@ impl Cache {
         offset: &mut usize,
     ) -> bool {
         let matches_fill = |event: &PositionReplayEvent| matches!(event, PositionReplayEvent::Filled(fragment) if fragment == fill);
-
         if let Some(index) = events[*offset..].iter().position(matches_fill) {
             *offset += index + 1;
             return true;
@@ -6335,7 +6684,7 @@ impl Cache {
         fill: &OrderFilled,
         source: &Position,
         closing: &OrderFilled,
-    ) -> anyhow::Result<([PositionId; 2], bool)> {
+    ) -> anyhow::Result<Option<([PositionId; 2], bool)>> {
         let positions = self.positions_refs(
             None,
             Some(&fill.instrument_id),
@@ -6359,12 +6708,9 @@ impl Cache {
                 })
         });
 
-        let (destination, opening) = openings.next().ok_or_else(|| {
-            anyhow::anyhow!(
-                "missing virtual flip fragment for order {}",
-                fill.client_order_id
-            )
-        })?;
+        let Some((destination, opening)) = openings.next() else {
+            return Ok(None);
+        };
 
         anyhow::ensure!(
             openings.next().is_none(),
@@ -6400,35 +6746,10 @@ impl Cache {
                 "ambiguous corrected virtual flip for order {}",
                 fill.client_order_id
             );
-            return Ok(([destination.id, source.id], corrected_closing));
+            return Ok(Some(([destination.id, source.id], corrected_closing)));
         }
 
-        Ok(([source.id, destination.id], corrected_closing))
-    }
-
-    fn reindex_hedging_position(&mut self, client_order_id: ClientOrderId) {
-        match self.hedging_flip_position_ids(client_order_id) {
-            Ok(Some([_, position_id])) => {
-                let position = self
-                    .position_ref(&position_id)
-                    .expect("proven position is cached");
-                let venue = position.instrument_id.venue;
-                let strategy_id = position.strategy_id;
-                drop(position);
-
-                if let Err(e) =
-                    self.add_position_id(&position_id, &venue, &client_order_id, &strategy_id)
-                {
-                    log::error!("Failed to index virtual flip for order {client_order_id}: {e}");
-                }
-            }
-            Ok(None) => {}
-            Err(e) => {
-                self.index.order_position.remove(&client_order_id);
-
-                log::error!("Cannot index virtual flip for order {client_order_id}: {e}");
-            }
-        }
+        Ok(Some(([source.id, destination.id], corrected_closing)))
     }
 
     /// Returns borrows of all positions matching the optional filter parameters.
@@ -6691,6 +7012,13 @@ impl Cache {
         Ok(self.general.get(key))
     }
 
+    /// Iterates over in-memory general cache keys in arbitrary order.
+    ///
+    /// Includes cache-owned keys, such as position snapshot blobs and position OMS entries.
+    pub fn general_keys(&self) -> impl ExactSizeIterator<Item = &str> {
+        self.general.keys().map(String::as_str)
+    }
+
     // -- DATA QUERIES ----------------------------------------------------------------------------
 
     /// Returns the price for the `instrument_id` and `price_type` (if found).
@@ -6703,16 +7031,9 @@ impl Cache {
     #[must_use]
     pub fn price(&self, instrument_id: &InstrumentId, price_type: PriceType) -> Option<Price> {
         match price_type {
-            PriceType::Bid => self
-                .quotes
-                .get(instrument_id)
-                .and_then(|quotes| quotes.front().map(|quote| quote.bid_price)),
-            PriceType::Ask => self
-                .quotes
-                .get(instrument_id)
-                .and_then(|quotes| quotes.front().map(|quote| quote.ask_price)),
-            PriceType::Mid => self.quotes.get(instrument_id).and_then(|quotes| {
-                let quote = quotes.front()?;
+            PriceType::Bid => self.quote(instrument_id).map(|quote| quote.bid_price),
+            PriceType::Ask => self.quote(instrument_id).map(|quote| quote.ask_price),
+            PriceType::Mid => self.quote(instrument_id).and_then(|quote| {
                 let bid = quote.bid_price;
                 let ask = quote.ask_price;
                 if bid.is_undefined() || bid.is_error() || ask.is_undefined() || ask.is_error() {
@@ -6734,8 +7055,8 @@ impl Cache {
                     bid_raw = (bid_raw / factor) * factor;
                     ask_raw = (ask_raw / factor) * factor;
                 }
-                let sum = bid_raw.checked_add(ask_raw)?;
 
+                let sum = bid_raw.checked_add(ask_raw)?;
                 if precision < FIXED_PRECISION {
                     let raw = PriceRaw::try_from(sum / 2).ok()?;
                     return Price::from_raw_checked(raw, precision + 1).ok();
@@ -6754,17 +7075,12 @@ impl Cache {
                 if sum % 2 != 0 && raw % 2 != 0 {
                     raw += sum.signum();
                 }
+
                 let raw = PriceRaw::try_from(raw).ok()?;
                 Price::from_raw_checked(raw, precision).ok()
             }),
-            PriceType::Last => self
-                .trades
-                .get(instrument_id)
-                .and_then(|trades| trades.front().map(|trade| trade.price)),
-            PriceType::Mark => self
-                .mark_prices
-                .get(instrument_id)
-                .and_then(|marks| marks.front().map(|mark| mark.value)),
+            PriceType::Last => self.trade(instrument_id).map(|trade| trade.price),
+            PriceType::Mark => self.mark_price(instrument_id).map(|mark| mark.value),
         }
     }
 
@@ -6847,6 +7163,21 @@ impl Cache {
             .map(|bars| bars.iter().copied().collect())
     }
 
+    /// Returns custom data for the `data_type` in reverse insertion order.
+    ///
+    /// Entries are not sorted by timestamp. The history is empty when no data is cached.
+    #[must_use]
+    pub fn custom_data_history(&self, data_type: &DataType) -> Vec<CustomData> {
+        self.custom_data
+            .get(data_type)
+            .map_or_default(|history| history.iter().cloned().collect())
+    }
+
+    /// Iterates over the data types with retained custom data in arbitrary order.
+    pub fn custom_data_types(&self) -> impl ExactSizeIterator<Item = &DataType> {
+        self.custom_data.keys()
+    }
+
     /// Returns the current order book for the `instrument_id`, or `None` if absent.
     ///
     /// The cache holds the current book state, not a history of book updates.
@@ -6906,6 +7237,7 @@ impl Cache {
 
     /// Returns the most recently added quote for the `instrument_id`, or `None` if absent.
     #[must_use]
+    #[inline]
     pub fn quote(&self, instrument_id: &InstrumentId) -> Option<&QuoteTick> {
         self.quotes
             .get(instrument_id)
@@ -6925,6 +7257,7 @@ impl Cache {
 
     /// Returns the most recently added trade for the `instrument_id`, or `None` if absent.
     #[must_use]
+    #[inline]
     pub fn trade(&self, instrument_id: &InstrumentId) -> Option<&TradeTick> {
         self.trades
             .get(instrument_id)
@@ -6944,10 +7277,26 @@ impl Cache {
 
     /// Returns the most recently added mark price update for the `instrument_id`, or `None` if absent.
     #[must_use]
+    #[inline]
     pub fn mark_price(&self, instrument_id: &InstrumentId) -> Option<&MarkPriceUpdate> {
         self.mark_prices
             .get(instrument_id)
             .and_then(|mark_prices| mark_prices.front())
+    }
+
+    /// Returns the mark price update at `index` for the `instrument_id`.
+    ///
+    /// Index 0 is the most recently added update; index 1 is the previous insertion.
+    /// Entries are not sorted by timestamp. Returns `None` when no update exists at the index.
+    #[must_use]
+    pub fn mark_price_at_index(
+        &self,
+        instrument_id: &InstrumentId,
+        index: usize,
+    ) -> Option<&MarkPriceUpdate> {
+        self.mark_prices
+            .get(instrument_id)
+            .and_then(|mark_prices| mark_prices.get(index))
     }
 
     /// Returns the most recently added index price update for the `instrument_id`, or `None` if absent.
@@ -6958,6 +7307,21 @@ impl Cache {
             .and_then(|index_prices| index_prices.front())
     }
 
+    /// Returns the index price update at `index` for the `instrument_id`.
+    ///
+    /// Index 0 is the most recently added update; index 1 is the previous insertion.
+    /// Entries are not sorted by timestamp. Returns `None` when no update exists at the index.
+    #[must_use]
+    pub fn index_price_at_index(
+        &self,
+        instrument_id: &InstrumentId,
+        index: usize,
+    ) -> Option<&IndexPriceUpdate> {
+        self.index_prices
+            .get(instrument_id)
+            .and_then(|index_prices| index_prices.get(index))
+    }
+
     /// Returns the most recently added funding rate update for the `instrument_id`, or `None` if absent.
     #[must_use]
     pub fn funding_rate(&self, instrument_id: &InstrumentId) -> Option<&FundingRateUpdate> {
@@ -6966,12 +7330,40 @@ impl Cache {
             .and_then(|funding_rates| funding_rates.front())
     }
 
+    /// Returns the funding rate update at `index` for the `instrument_id`.
+    ///
+    /// Index 0 is the most recently added update; index 1 is the previous insertion.
+    /// Entries are not sorted by timestamp. Returns `None` when no update exists at the index.
+    #[must_use]
+    pub fn funding_rate_at_index(
+        &self,
+        instrument_id: &InstrumentId,
+        index: usize,
+    ) -> Option<&FundingRateUpdate> {
+        self.funding_rates
+            .get(instrument_id)
+            .and_then(|funding_rates| funding_rates.get(index))
+    }
+
     /// Returns the most recently added instrument status for the `instrument_id`, or `None` if absent.
     #[must_use]
     pub fn instrument_status(&self, instrument_id: &InstrumentId) -> Option<&InstrumentStatus> {
+        self.instrument_status_at_index(instrument_id, 0)
+    }
+
+    /// Returns the instrument status at `index` for the `instrument_id`.
+    ///
+    /// Index 0 is the most recently added status. Entries are not sorted by timestamp.
+    /// Returns `None` when no status exists at the index.
+    #[must_use]
+    pub fn instrument_status_at_index(
+        &self,
+        instrument_id: &InstrumentId,
+        index: usize,
+    ) -> Option<&InstrumentStatus> {
         self.instrument_statuses
             .get(instrument_id)
-            .and_then(|statuses| statuses.front())
+            .and_then(|statuses| statuses.get(index))
     }
 
     /// Returns the close cached for `instrument_id`, if present.
@@ -6980,6 +7372,16 @@ impl Cache {
     #[must_use]
     pub fn instrument_close(&self, instrument_id: &InstrumentId) -> Option<&InstrumentClose> {
         self.instrument_closes.get(instrument_id)
+    }
+
+    /// Returns the cached contract expiry close for `instrument_id`, if present.
+    #[must_use]
+    pub fn instrument_expiry_close(
+        &self,
+        instrument_id: &InstrumentId,
+    ) -> Option<&InstrumentClose> {
+        self.instrument_close(instrument_id)
+            .filter(|close| close.close_type == InstrumentCloseType::ContractExpired)
     }
 
     /// Returns references to all instrument IDs with a cached close.
@@ -7001,6 +7403,23 @@ impl Cache {
     #[must_use]
     pub fn bar_at_index(&self, bar_type: &BarType, index: usize) -> Option<&Bar> {
         self.bars.get(bar_type).and_then(|bars| bars.get(index))
+    }
+
+    /// Returns the most recently added custom data for the `data_type`, or `None` if absent.
+    #[must_use]
+    pub fn custom_data(&self, data_type: &DataType) -> Option<&CustomData> {
+        self.custom_data_at_index(data_type, 0)
+    }
+
+    /// Returns custom data at `index` for the `data_type`.
+    ///
+    /// Index 0 is the most recently added item. Entries are not sorted by timestamp.
+    /// Returns `None` when no item exists at the index.
+    #[must_use]
+    pub fn custom_data_at_index(&self, data_type: &DataType, index: usize) -> Option<&CustomData> {
+        self.custom_data
+            .get(data_type)
+            .and_then(|history| history.get(index))
     }
 
     /// Gets the order book update count for the `instrument_id`.
@@ -7065,6 +7484,14 @@ impl Cache {
         self.bars.get(bar_type).map_or(0, BoundedVecDeque::len)
     }
 
+    /// Returns the number of retained custom data records for `data_type`.
+    #[must_use]
+    pub fn custom_data_count(&self, data_type: &DataType) -> usize {
+        self.custom_data
+            .get(data_type)
+            .map_or(0, BoundedVecDeque::len)
+    }
+
     /// Returns whether the cache contains an order book for the `instrument_id`.
     #[must_use]
     pub fn has_order_book(&self, instrument_id: &InstrumentId) -> bool {
@@ -7073,13 +7500,13 @@ impl Cache {
 
     /// Returns whether the cache contains quotes for the `instrument_id`.
     #[must_use]
-    pub fn has_quote_ticks(&self, instrument_id: &InstrumentId) -> bool {
+    pub fn has_quotes(&self, instrument_id: &InstrumentId) -> bool {
         self.quote_count(instrument_id) > 0
     }
 
     /// Returns whether the cache contains trades for the `instrument_id`.
     #[must_use]
-    pub fn has_trade_ticks(&self, instrument_id: &InstrumentId) -> bool {
+    pub fn has_trades(&self, instrument_id: &InstrumentId) -> bool {
         self.trade_count(instrument_id) > 0
     }
 
@@ -7158,7 +7585,6 @@ impl Cache {
         }
 
         let (bid_quote, ask_quote, alternates) = self.build_quote_table(&venue);
-
         if alternates.is_empty() {
             get_exchange_rate(
                 from_currency.code,
@@ -7204,6 +7630,7 @@ impl Cache {
                 }
             } else {
                 let quotes = bar_quotes.get_or_insert_with(|| self.build_bar_quote_table(venue));
+
                 match (
                     quotes.get(&(*instrument_id, PriceType::Bid)),
                     quotes.get(&(*instrument_id, PriceType::Ask)),
@@ -7221,6 +7648,7 @@ impl Cache {
             pair_buffer.push('/');
             pair_buffer.push_str(quote);
             let pair = Ustr::from(pair_buffer.as_str());
+
             let preference = (
                 bid_price.is_positive() && ask_price.is_positive(),
                 instrument.instrument_class() == InstrumentClass::Spot,
@@ -7299,6 +7727,15 @@ impl Cache {
         self.mark_xrates.get(&(from_currency, to_currency)).copied()
     }
 
+    /// Iterates over stored mark exchange rates as `(from, to, rate)` in arbitrary order.
+    ///
+    /// Each stored direction has its own entry. Either direction can be cleared independently.
+    pub fn mark_xrates(&self) -> impl ExactSizeIterator<Item = (Currency, Currency, f64)> + '_ {
+        self.mark_xrates
+            .iter()
+            .map(|(&(from, to), &rate)| (from, to, rate))
+    }
+
     /// Sets the mark exchange rate for the given currency pair and automatically sets the inverse rate.
     ///
     /// # Panics
@@ -7340,6 +7777,11 @@ impl Cache {
         self.currencies
             .get(code)
             .ok_or_else(|| CurrencyLookupError::not_found(*code))
+    }
+
+    /// Iterates over currency definitions held in the cache in arbitrary order.
+    pub fn currencies(&self) -> impl ExactSizeIterator<Item = &Currency> {
+        self.currencies.values()
     }
 
     // -- INSTRUMENT QUERIES ----------------------------------------------------------------------
@@ -7401,6 +7843,30 @@ impl Cache {
             .filter(|i| &i.id().venue == venue)
             .filter(|i| i.underlying() == Some(*root))
             .filter(|i| i.instrument_class() == class)
+            .collect()
+    }
+
+    /// Returns instrument IDs for cached order books, own order books, ticks, bars,
+    /// mark and index prices, funding rates, statuses, closes, and Greeks.
+    ///
+    /// Includes IDs without an instrument definition. Custom data is keyed separately by
+    /// [`DataType`] and is discoverable through [`Self::custom_data_types`].
+    #[must_use]
+    pub fn market_data_instrument_ids(&self) -> AHashSet<InstrumentId> {
+        self.books
+            .keys()
+            .chain(self.own_books.keys())
+            .chain(self.quotes.keys())
+            .chain(self.trades.keys())
+            .chain(self.mark_prices.keys())
+            .chain(self.index_prices.keys())
+            .chain(self.funding_rates.keys())
+            .chain(self.instrument_statuses.keys())
+            .chain(self.instrument_closes.keys())
+            .chain(self.greeks.keys())
+            .chain(self.option_greeks.keys())
+            .copied()
+            .chain(self.bars.keys().map(BarType::instrument_id))
             .collect()
     }
 
@@ -7591,10 +8057,16 @@ impl Cache {
     /// Returns owned copies of every account in the cache.
     #[must_use]
     pub fn accounts_all_owned(&self) -> Vec<AccountAny> {
+        self.accounts_all_refs()
+            .map(|account| account.cloned())
+            .collect()
+    }
+
+    /// Iterates over the cached accounts. Drop each borrow before mutating its account.
+    pub fn accounts_all_refs(&self) -> impl Iterator<Item = AccountRef<'_>> {
         self.accounts
             .values()
-            .map(|account_cell| account_cell.borrow().clone())
-            .collect()
+            .map(|account_cell| AccountRef::new(account_cell.borrow()))
     }
 
     /// Updates the own order book with an order.
@@ -7610,7 +8082,6 @@ impl Cache {
         }
 
         let instrument_id = order.instrument_id();
-
         if !self.own_books.contains_key(&instrument_id) {
             if order.is_closed() {
                 return;
@@ -7625,7 +8096,6 @@ impl Cache {
         };
 
         let own_book_order = order.to_own_book_order();
-
         if order.is_closed() {
             if let Err(e) = own_book.delete(own_book_order) {
                 log::debug!(
@@ -7644,6 +8114,7 @@ impl Cache {
                 );
                 own_book.add(own_book_order);
             }
+
             log::debug!("Updated order {} in own book", order.client_order_id());
         }
     }
@@ -7657,6 +8128,7 @@ impl Cache {
         let Some(order_cell) = self.orders.get(client_order_id) else {
             return;
         };
+
         let order = order_cell.borrow();
         let instrument_id = order.instrument_id();
         let own_book_order = if order.has_price() {
@@ -7664,6 +8136,7 @@ impl Cache {
         } else {
             None
         };
+
         drop(order);
 
         self.index.orders_open.remove(client_order_id);
@@ -7710,13 +8183,45 @@ impl Cache {
     }
 }
 
+enum HedgingPositionLink {
+    NoFlip,
+    ProvenRoute {
+        previous: PositionId,
+        current: PositionId,
+    },
+    RetainIndexedLink,
+}
+
 type QuoteTable = (
     AHashMap<Ustr, Decimal>,
     AHashMap<Ustr, Decimal>,
     Vec<(Ustr, Decimal, Decimal)>,
 );
 
-const POSITION_OMS_KEY_PREFIX: &str = "position_oms:";
+const INTEGRITY_FAILURE: &str = "Integrity failure";
+
+#[cfg_attr(
+    not(feature = "defi"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "only DeFi integrity rejections propagate"
+    )
+)]
+fn handle_persistence_result(
+    operation: impl Display,
+    result: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if let Err(e) = result {
+        #[cfg(feature = "defi")]
+        if e.is::<IntegrityError>() {
+            return Err(e);
+        }
+
+        log::error!("Failed to {operation}: {e:#}");
+    }
+
+    Ok(())
+}
 
 fn position_oms_key(position_id: PositionId) -> String {
     format!("{POSITION_OMS_KEY_PREFIX}{position_id}")
@@ -7724,11 +8229,57 @@ fn position_oms_key(position_id: PositionId) -> String {
 
 fn resolve_position_oms(position: &Position, oms_type: OmsType) -> OmsType {
     if oms_type == OmsType::Unspecified
-        && position.id.as_str() == format!("{}-{}", position.instrument_id, position.strategy_id)
+        && (position.id.as_str() == format!("{}-{}", position.instrument_id, position.strategy_id)
+            || position.strategy_id.is_external()
+                && position.id
+                    == external_netting_position_id(position.instrument_id, position.account_id))
     {
         OmsType::Netting
     } else {
         oms_type
+    }
+}
+
+fn legacy_external_netting_position_id(instrument_id: InstrumentId) -> PositionId {
+    PositionId::new(format!("{instrument_id}-EXTERNAL"))
+}
+
+/// Returns the account-scoped position ID for automatic EXTERNAL NETTING.
+///
+/// Uses `<account_id>:<instrument_id>-EXTERNAL` with reserved characters escaped.
+#[must_use]
+pub fn external_netting_position_id(
+    instrument_id: InstrumentId,
+    account_id: AccountId,
+) -> PositionId {
+    let suffix = "-EXTERNAL";
+    let account = account_id.as_str();
+    let symbol = instrument_id.symbol.as_str();
+    let venue = instrument_id.venue.as_str();
+    let mut id =
+        String::with_capacity(account.len() + symbol.len() + venue.len() + suffix.len() + 2);
+    // The position ID's P- prefix is reserved for virtual positions
+    push_external_position_id_component(&mut id, account, account.starts_with("P-"));
+    id.push(':');
+    push_external_position_id_component(&mut id, symbol, false);
+    id.push('.');
+    // A venue hyphen could make the suffix look like a tagged strategy ID
+    push_external_position_id_component(&mut id, venue, true);
+    id.push_str(suffix);
+    PositionId::new(id)
+}
+
+fn push_external_position_id_component(id: &mut String, component: &str, escape_hyphen: bool) {
+    for ch in component.chars() {
+        match ch {
+            '%' => id.push_str("%25"),
+            ':' => id.push_str("%3A"),
+            '.' => id.push_str("%2E"),
+            '*' => id.push_str("%2A"),
+            '?' => id.push_str("%3F"),
+            '-' if escape_hyphen => id.push_str("%2D"),
+            _ => id.push(ch),
+        }
     }
 }
 
@@ -7762,7 +8313,6 @@ fn insert_bar(bars: &mut BoundedVecDeque<Bar>, bar: Bar) {
 /// with an equal `ts_event`.
 fn insert_bar_historical(bars: &mut BoundedVecDeque<Bar>, bar: Bar) {
     let index = bars.partition_point(|cached| cached.ts_event > bar.ts_event);
-
     if bar.bar_type.spec().is_time_aggregated()
         && bars
             .get(index)

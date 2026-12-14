@@ -108,15 +108,15 @@ async def main() -> None:
         max_retries=0,
         connect_timeout_secs=45,
     )
+
     node = (
         LiveNode.builder("FINFEED-HISTORICAL-BOOK", TraderId("TESTER-001"), Environment.LIVE)
         .with_load_state(False)
         .with_save_state(False)
         .with_reconciliation(False)
-        .with_timeout_connection(60)
-        .with_timeout_portfolio(0)
+        .with_timeout_connection_secs(60)
+        .with_timeout_portfolio_secs(0)
         .with_delay_post_stop_secs(0)
-        .with_delay_shutdown_secs(0)
         .add_data_client(None, FinFeedDataClientFactory(), config)
         .build()
     )

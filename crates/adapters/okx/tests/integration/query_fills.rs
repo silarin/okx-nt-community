@@ -12,7 +12,7 @@
 //  See the License for the specific language governing permissions and
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
-//! Exercises order queries and stream fills through the native LiveNode and OKX transport.
+//! Exercises order queries and stream fills through the native `LiveNode` and OKX transport.
 //! Venue responses use loopback fixtures; explicit legacy-state tests inject native reports.
 //! Bounded REST recovery forwards native fill reports through the node's report ingress.
 
@@ -172,6 +172,7 @@ struct Venue {
     omit_submission_ack: std::sync::atomic::AtomicBool,
     queries: tokio::sync::Mutex<Vec<HashMap<String, String>>>,
     instruments: tokio::sync::Mutex<Value>,
+    recover_instrument: std::sync::atomic::AtomicBool,
     balance: tokio::sync::Mutex<Value>,
     report: tokio::sync::Mutex<Value>,
     order_details: tokio::sync::Mutex<HashMap<String, Value>>,
@@ -295,23 +296,24 @@ async fn serve_socket(mut socket: WebSocket, state: Arc<Venue>) {
 async fn start_venue() -> (SocketAddr, Arc<Venue>, tokio::task::JoinHandle<()>) {
     let (updates, _) = tokio::sync::broadcast::channel(32);
     let state = Arc::new(Venue {
-        requests: Default::default(),
-        bulk: Default::default(),
-        submissions: Default::default(),
-        omit_submission_ack: Default::default(),
-        queries: Default::default(),
+        requests: tokio::sync::Mutex::default(),
+        bulk: std::sync::atomic::AtomicBool::default(),
+        submissions: tokio::sync::Mutex::default(),
+        omit_submission_ack: std::sync::atomic::AtomicBool::default(),
+        queries: tokio::sync::Mutex::default(),
         instruments: tokio::sync::Mutex::new(instruments()),
+        recover_instrument: std::sync::atomic::AtomicBool::default(),
         balance: tokio::sync::Mutex::new(balance()),
         report: tokio::sync::Mutex::new(json!({"code":"0","msg":"","data":[]})),
-        order_details: Default::default(),
+        order_details: tokio::sync::Mutex::default(),
         fills: tokio::sync::Mutex::new(json!({"code":"0","msg":"","data":[]})),
         historical_fills: tokio::sync::Mutex::new(json!({"code":"0","msg":"","data":[]})),
-        next_fill_page: Default::default(),
-        scoped_fills: Default::default(),
-        order_fills: Default::default(),
-        stalled_request: Default::default(),
-        order_response_gate: Default::default(),
-        fill_queries: Default::default(),
+        next_fill_page: tokio::sync::Mutex::default(),
+        scoped_fills: tokio::sync::Mutex::default(),
+        order_fills: tokio::sync::Mutex::default(),
+        stalled_request: tokio::sync::Mutex::default(),
+        order_response_gate: tokio::sync::Notify::default(),
+        fill_queries: tokio::sync::Mutex::default(),
         updates,
     });
     let mut router = Router::new()
@@ -319,7 +321,20 @@ async fn start_venue() -> (SocketAddr, Arc<Venue>, tokio::task::JoinHandle<()>) 
         .route("/ws/business", get(websocket))
         .route(
             "/api/v5/public/instruments",
-            get(|State(s): State<Arc<Venue>>| async move { Json(s.instruments.lock().await.clone()) }),
+            get(|State(s): State<Arc<Venue>>, Query(q): Query<HashMap<String,String>>| async move {
+                if s.recover_instrument.load(std::sync::atomic::Ordering::Relaxed) {
+                    if q.get("instId").is_some_and(|id| id == "BTC-USD") {
+                        s.requests.lock().await.push("recover BTC-USD".to_string());
+                    } else {
+                        let mut unrelated = instruments();
+                        unrelated["data"][0]["instId"] = json!("ETH-USD");
+                        unrelated["data"][0]["baseCcy"] = json!("ETH");
+                        unrelated["data"][0]["instIdCode"] = json!(43);
+                        return Json(unrelated);
+                    }
+                }
+                Json(s.instruments.lock().await.clone())
+            }),
         )
         .route(
             "/api/v5/account/instruments",
@@ -476,6 +491,17 @@ fn build_node_with_store(
     store: Option<EventStoreConfig>,
     shutdown_evidence: Option<Rc<RefCell<Option<ExecutionReport>>>>,
 ) -> LiveNode {
+    build_node_with_discovery(addr, events, source, store, shutdown_evidence, true)
+}
+
+fn build_node_with_discovery(
+    addr: SocketAddr,
+    events: Rc<RefCell<Vec<OrderEventAny>>>,
+    source: QuerySource,
+    store: Option<EventStoreConfig>,
+    shutdown_evidence: Option<Rc<RefCell<Option<ExecutionReport>>>>,
+    seed_instrument: bool,
+) -> LiveNode {
     assert!(addr.ip().is_loopback());
     let exec_engine = LiveExecutionEngineConfig {
         submission_recovery_policy: SubmissionRecoveryPolicy::RetainUnresolved,
@@ -545,16 +571,18 @@ fn build_node_with_store(
     }
 
     let mut node = builder.build().unwrap();
-    let response: OKXResponse<OKXInstrument> = serde_json::from_value(instruments()).unwrap();
-    let instrument = parse_instrument_any(&response.data[0], None, None, Default::default())
-        .unwrap()
-        .unwrap();
-    assert_eq!(instrument.id(), InstrumentId::from(INSTRUMENT));
-    node.kernel()
-        .cache
-        .borrow_mut()
-        .add_instrument(instrument)
-        .unwrap();
+    if seed_instrument {
+        let response: OKXResponse<OKXInstrument> = serde_json::from_value(instruments()).unwrap();
+        let instrument = parse_instrument_any(&response.data[0], None, None, UnixNanos::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(instrument.id(), InstrumentId::from(INSTRUMENT));
+        node.kernel()
+            .cache
+            .borrow_mut()
+            .add_instrument(instrument)
+            .unwrap();
+    }
     node.add_strategy(ProbeStrategy {
         market: false,
         side: OrderSide::Buy,
@@ -1571,6 +1599,7 @@ async fn test_query_rejects_unproven_cached_executions(
             .send(wire_order("live", "0", "0", "", "0", "0", submitted_ms))
             .unwrap();
         wait_until(|| cached(&cache).status() == OrderStatus::Accepted).await;
+
         if synthetic {
             // Model a legacy cached native execution; current stream admission never
             // fabricates this ID. A later venue history must reject the mismatch.
@@ -3126,6 +3155,7 @@ async fn test_conflicting_execution_evidence_survives_quantity_agreement_and_res
         assert_eq!(before["positions"][0]["commissions"], json!(["0.05 USD"]));
         assert_eq!(before["positions"][0]["realized_pnl"], "-0.05 USD");
         assert_eq!(before["fills"][1]["commission"], "0.03 USD");
+
         if rest {
             let first_fill = json!({"instType":"SPOT", "instId":"BTC-USD", "ordId":VID, "clOrdId":CID,
                 "tradeId":"90001", "billId":"80001", "fillSz":"0.00040000", "fillPx":"50000.0",
@@ -5910,7 +5940,7 @@ async fn test_cold_order_only_tied_closing_fills_and_restart(
         .cache
         .borrow_mut()
         .add_instrument(
-            parse_instrument_any(&instruments.data[0], None, None, Default::default())
+            parse_instrument_any(&instruments.data[0], None, None, UnixNanos::default())
                 .unwrap()
                 .unwrap(),
         )
@@ -6272,12 +6302,25 @@ async fn test_cold_order_only_tied_closing_fills_and_restart(
 #[tokio::test]
 async fn test_startup_bulk_observations_precede_scoped_history(
     #[values(false, true)] start_only: bool,
-    #[values("matching", "fee", "tradeId", "fillSz", "fillPx", "fillTime", "zero")] conflict_field: &str,
+    #[values(
+        "matching",
+        "fee",
+        "tradeId",
+        "fillSz",
+        "fillPx",
+        "fillTime",
+        "zero",
+        "uncached_matching",
+        "uncached_tradeId"
+    )]
+    scenario: &str,
 ) {
+    let uncached = scenario.starts_with("uncached_");
+    let conflict_field = scenario.strip_prefix("uncached_").unwrap_or(scenario);
     let conflict = conflict_field != "matching";
     let store = tempfile::TempDir::new().unwrap();
     let (addr, venue, server) = start_venue().await;
-    let mut node = build_node_with_store(
+    let mut node = build_node_with_discovery(
         addr,
         Rc::new(RefCell::new(Vec::new())),
         QuerySource::Direct,
@@ -6287,6 +6330,7 @@ async fn test_startup_bulk_observations_precede_scoped_history(
             ..Default::default()
         }),
         Some(Rc::new(RefCell::new(None))),
+        !uncached,
     );
     // start() leaves connection channels undriven; model a restored native account.
     let response: OKXResponse<OKXAccount> = serde_json::from_value(balance()).unwrap();
@@ -6313,6 +6357,18 @@ async fn test_startup_bulk_observations_precede_scoped_history(
         "-0.05",
         timestamp,
     );
+
+    if uncached {
+        venue
+            .recover_instrument
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        venue.order_details.lock().await.insert(
+            VID.to_string(),
+            json!({"code":"0", "msg":"", "data":frame["data"]}),
+        );
+        frame["data"][0]["state"] = json!("partially_filled");
+        frame["data"][0]["sz"] = json!("0.00200000");
+    }
 
     match conflict_field {
         "tradeId" => frame["data"][0]["tradeId"] = json!("99999"),
@@ -6367,6 +6423,16 @@ async fn test_startup_bulk_observations_precede_scoped_history(
     .await
     .unwrap();
     assert!(venue.submissions.lock().await.is_empty());
+    if uncached {
+        assert!(
+            venue
+                .requests
+                .lock()
+                .await
+                .iter()
+                .any(|path| path == "recover BTC-USD")
+        );
+    }
     let state = if conflict {
         let error = result.unwrap_err();
         assert!(

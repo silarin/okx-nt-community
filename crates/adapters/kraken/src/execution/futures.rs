@@ -35,6 +35,7 @@ use nautilus_common::{
         GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
         ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, SubmitOrderList,
     },
+    msgbus::{InstrumentSubscription, TypedHandler, switchboard::get_instruments_pattern},
 };
 use nautilus_core::{
     AtomicMap, DurationNanos, Params, UUID4, UnixNanos,
@@ -83,7 +84,10 @@ use crate::{
     },
     websocket::{
         dispatch::{self, OrderIdentity, WsDispatchState},
-        futures::{client::KrakenFuturesWebSocketClient, messages::KrakenFuturesWsMessage},
+        futures::{
+            client::{FuturesExecutionMessage, KrakenFuturesWebSocketClient},
+            messages::KrakenFuturesWsMessage,
+        },
     },
 };
 
@@ -110,6 +114,7 @@ pub struct KrakenFuturesExecutionClient {
     emitter: ExecutionEventEmitter,
     http: KrakenFuturesHttpClient,
     ws: KrakenFuturesWebSocketClient,
+    instrument_subscription: Option<InstrumentSubscription>,
     cancellation_token: CancellationToken,
     session_tasks: TaskGroup,
     pending_tasks: TaskGroup,
@@ -189,6 +194,7 @@ impl KrakenFuturesExecutionClient {
             emitter,
             http,
             ws,
+            instrument_subscription: None,
             cancellation_token,
             session_tasks,
             pending_tasks,
@@ -289,7 +295,9 @@ impl KrakenFuturesExecutionClient {
             return;
         }
 
-        if let Err(reason) = validate_order(order) {
+        if let Err(reason) = validate_order_type(order.order_type())
+            .and_then(|()| validate_client_order_id(order.client_order_id()))
+        {
             self.emitter.emit_order_denied(order, &reason.to_string());
             return;
         }
@@ -404,11 +412,12 @@ impl KrakenFuturesExecutionClient {
         });
     }
 
-    fn spawn_message_handler(&mut self) -> anyhow::Result<()> {
-        let mut rx = self
-            .ws
-            .take_output_rx()
-            .context("Failed to take futures WebSocket output receiver")?;
+    fn spawn_message_handler(
+        &self,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<FuturesExecutionMessage>,
+    ) -> anyhow::Result<()> {
+        self.ws_dispatch_state.invalidate_delta_links();
+
         let emitter = self.emitter.clone();
         let instruments = self.instruments.clone();
         let truncated_id_map = self.truncated_id_map.clone();
@@ -460,7 +469,7 @@ impl KrakenFuturesExecutionClient {
 
     #[expect(clippy::too_many_arguments)]
     fn handle_ws_message(
-        msg: KrakenFuturesWsMessage,
+        msg: FuturesExecutionMessage,
         emitter: &ExecutionEventEmitter,
         dispatch_state: &Arc<WsDispatchState>,
         instruments: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
@@ -473,9 +482,9 @@ impl KrakenFuturesExecutionClient {
     ) {
         let ts_init = clock.get_time_ns();
 
-        match msg {
+        match msg.message {
             KrakenFuturesWsMessage::OpenOrdersDelta(delta) => {
-                dispatch::futures::open_orders_delta(
+                dispatch::futures::open_orders_delta_with_fills_ready(
                     &delta,
                     dispatch_state,
                     emitter,
@@ -486,6 +495,7 @@ impl KrakenFuturesExecutionClient {
                     venue_order_qty,
                     account_id,
                     ts_init,
+                    msg.fills_ready,
                 );
             }
             KrakenFuturesWsMessage::OpenOrdersCancel(cancel) => {
@@ -517,6 +527,8 @@ impl KrakenFuturesExecutionClient {
                 log::debug!("Received challenge: length={}", challenge.len());
             }
             KrakenFuturesWsMessage::Reconnected => {
+                dispatch_state.invalidate_delta_links();
+
                 log::info!("Futures execution WebSocket reconnected");
             }
             KrakenFuturesWsMessage::Ticker(_)
@@ -562,6 +574,7 @@ impl KrakenFuturesExecutionClient {
         let instrument_id = cmd.instrument_id;
         let quantity = cmd.quantity;
         let price = cmd.price;
+        let trigger_price = cmd.trigger_price;
 
         log::debug!(
             "Modifying order: venue_order_id={venue_order_id:?}, client_order_id={client_order_id}"
@@ -579,7 +592,7 @@ impl KrakenFuturesExecutionClient {
                     venue_order_id,
                     quantity,
                     price,
-                    None,
+                    trigger_price,
                 )
                 .await
             {
@@ -621,6 +634,41 @@ impl KrakenFuturesExecutionClient {
     }
 }
 
+impl KrakenFuturesExecutionClient {
+    fn subscribe_instruments(&mut self) {
+        if self.instrument_subscription.is_some() {
+            return;
+        }
+
+        let http = self.http.clone();
+        let instruments = Arc::clone(&self.instruments);
+        self.instrument_subscription = Some(InstrumentSubscription::new(
+            get_instruments_pattern(self.venue()),
+            TypedHandler::from(move |instrument: &InstrumentAny| {
+                Self::apply_instrument(&http, &instruments, instrument.clone());
+            }),
+        ));
+    }
+
+    fn apply_instrument(
+        http: &KrakenFuturesHttpClient,
+        instruments: &AtomicMap<InstrumentId, InstrumentAny>,
+        instrument: InstrumentAny,
+    ) {
+        let id = instrument.id();
+        if id.venue == *KRAKEN_VENUE
+            && matches!(instrument, InstrumentAny::CryptoPerpetual(_))
+            && instruments
+                .load()
+                .get(&id)
+                .is_none_or(|previous| previous.ts_init() <= instrument.ts_init())
+        {
+            http.cache_instrument(instrument.clone());
+            instruments.insert(id, instrument);
+        }
+    }
+}
+
 #[async_trait(?Send)]
 impl ExecutionClient for KrakenFuturesExecutionClient {
     fn is_connected(&self) -> bool {
@@ -637,6 +685,10 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
 
     fn venue(&self) -> Venue {
         *KRAKEN_VENUE
+    }
+
+    fn on_instrument(&mut self, instrument: InstrumentAny) {
+        Self::apply_instrument(&self.http, &self.instruments, instrument);
     }
 
     fn oms_type(&self) -> OmsType {
@@ -661,6 +713,8 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
     }
 
     fn start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_instruments();
+
         if self.core.is_started() {
             return Ok(());
         }
@@ -678,6 +732,8 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
     }
 
     fn stop(&mut self) -> anyhow::Result<()> {
+        self.instrument_subscription.take();
+
         if self.core.is_stopped() {
             return Ok(());
         }
@@ -693,6 +749,8 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
     }
 
     async fn connect(&mut self) -> anyhow::Result<()> {
+        self.subscribe_instruments();
+
         if self.core.is_connected() && self.session_tasks.is_open() && self.pending_tasks.is_open()
         {
             return Ok(());
@@ -702,12 +760,19 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         self.prepare_task_groups().await?;
 
         if !self.core.instruments_initialized() {
-            let instruments = self
+            let mut instruments = self
                 .http
                 .request_instruments()
                 .await
                 .context("Failed to load Kraken futures instruments")?;
             log::debug!("Loaded {} Futures instruments", instruments.len());
+            let current = self.instruments.load();
+            instruments.retain(|instrument| {
+                current
+                    .get(&instrument.id())
+                    .is_none_or(|cached| cached.ts_init() <= instrument.ts_init())
+            });
+
             self.http.cache_instruments(&instruments);
             self.core.set_instruments_initialized();
         }
@@ -719,8 +784,9 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         });
 
         let session_result = async {
-            self.ws
-                .connect()
+            let rx = self
+                .ws
+                .connect_execution()
                 .await
                 .context("Failed to connect futures WebSocket")?;
             self.ws
@@ -748,7 +814,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             self.emitter.send_account_state(account_state);
             self.await_account_registered(30.0).await?;
 
-            self.spawn_message_handler()?;
+            self.spawn_message_handler(rx)?;
 
             self.ws
                 .subscribe_executions()
@@ -801,9 +867,20 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             .http
             .request_order_status_reports_checked(account_id, cmd.instrument_id, None, None, false)
             .await?;
+
+        // A withheld report answers for nothing, but it still shows which venue order echoes the
+        // queried client order ID.
+        reports.extend_from_slice(coverage.withheld());
         name_reports_by_cached_order(&self.core.cache(), &mut reports);
 
-        let matched = queried.find_report(&self.core.cache(), &reports)?;
+        let matched = queried
+            .find_report(&self.core.cache(), &reports)?
+            .filter(|report| {
+                !coverage
+                    .withheld()
+                    .iter()
+                    .any(|withheld| withheld.venue_order_id == report.venue_order_id)
+            });
         let mut stray_rows = queried.has_stray_report(&self.core.cache(), &reports);
 
         if let Some(mut report) = matched {
@@ -1076,12 +1153,16 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         // venue can refuse the history page, since every `/history` endpoint draws on one token
         // pool; a refusal degrades startup to the open-only read and marks the set incomplete.
         // Any other failure fails the mass status, as a failed open-order read does.
-        let (mut order_reports, orders_complete) = match self
+        let (mut order_reports, orders_complete, skipped_orders) = match self
             .http
             .request_order_status_reports_checked(account_id, None, start, None, false)
             .await
         {
-            Ok((reports, coverage)) => (reports, coverage.is_complete()),
+            Ok((reports, coverage)) => {
+                let complete = coverage.is_complete();
+                let skipped: Vec<VenueOrderId> = coverage.skipped().iter().copied().collect();
+                (reports, complete, skipped)
+            }
             Err(e) if is_refused_history_read(&e) => {
                 log::warn!(
                     "Order history read refused for mass status, reading open orders only and \
@@ -1091,7 +1172,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
                     .http
                     .request_order_status_reports_checked(account_id, None, start, None, true)
                     .await?;
-                (reports, false)
+                (reports, false, Vec::new())
             }
             Err(e) => return Err(e),
         };
@@ -1163,7 +1244,9 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
         // its report. With no order, and no venue position ID on a Kraken fill, the engine drops
         // them, but on an instrument with a position report its partial-window adjustment first
         // counts every fill there when sizing a synthetic opening, so they would skew that
-        // opening without ever being applied.
+        // opening without ever being applied. The same goes for an order the read itself left
+        // without a report because a skipped row names it, unless a fill echoes a cached order
+        // the venue order ID does not index yet, which the engine applies it to.
         let mut withheld = false;
         let mut withheld_fills: HashSet<VenueOrderId> = HashSet::new();
         {
@@ -1202,6 +1285,32 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             });
         }
         fill_reports.retain(|fill| !withheld_fills.contains(&fill.venue_order_id));
+        {
+            let cache = self.core.cache();
+            let mut dropped: HashMap<VenueOrderId, usize> = HashMap::new();
+            fill_reports.retain(|fill| {
+                let drop = skipped_orders.contains(&fill.venue_order_id)
+                    && cache.client_order_id(&fill.venue_order_id).is_none()
+                    && !fill
+                        .client_order_id
+                        .is_some_and(|id| cache.order_exists(&id))
+                    && !order_reports
+                        .iter()
+                        .any(|report| report.venue_order_id == fill.venue_order_id);
+
+                if drop {
+                    *dropped.entry(fill.venue_order_id).or_default() += 1;
+                }
+                !drop
+            });
+
+            for (venue_order_id, count) in &dropped {
+                log::warn!(
+                    "Withholding {count} page fill(s) of uncached order {venue_order_id} from mass \
+                     status: a skipped history row left the order without a report"
+                );
+            }
+        }
         let orders_complete = orders_complete && !withheld;
 
         let position_reports = self
@@ -1394,11 +1503,11 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             orders.len()
         );
 
-        // A list's open members go out together or not at all, so no leg is stranded
+        // An invalid client order ID denies the whole list before any leg is sent
         if let Some(reason) = orders
             .iter()
             .filter(|order| !order.is_closed())
-            .find_map(|order| validate_order(order).err())
+            .find_map(|order| validate_client_order_id(order.client_order_id()).err())
         {
             for order in orders.iter().filter(|order| !order.is_closed()) {
                 self.emitter.emit_order_denied(order, &reason.to_string());
@@ -1422,6 +1531,11 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
             // submit market orders individually
             if order.order_type() == OrderType::Market {
                 self.submit_single_order(order, "submit_order_list");
+                continue;
+            }
+
+            if let Err(reason) = validate_order_type(order.order_type()) {
+                self.emitter.emit_order_denied(order, &reason.to_string());
                 continue;
             }
 
@@ -1457,6 +1571,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
 
         self.spawn_task("submit_order_list", async move {
             let results = http.send_order_batches(order_tuples).await;
+
             for (result, (strategy_id, instrument_id, client_order_id)) in
                 results.into_iter().zip(&order_meta)
             {
@@ -1624,7 +1739,7 @@ impl ExecutionClient for KrakenFuturesExecutionClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 struct CancelRequestContext {
     command_id: UUID4,
     strategy_id: StrategyId,
@@ -2048,10 +2163,25 @@ impl KrakenFuturesExecutionClient {
     }
 }
 
-/// Checks an order against the venue's documented limits before it is submitted.
-fn validate_order(order: &OrderAny) -> Result<(), OrderDeniedReason> {
-    let len = order.client_order_id().as_str().len();
+const KRAKEN_FUTURES_SUPPORTED_ORDER_TYPES: &[OrderType] = &[
+    OrderType::Market,
+    OrderType::Limit,
+    OrderType::StopMarket,
+    OrderType::StopLimit,
+    OrderType::MarketIfTouched,
+    OrderType::LimitIfTouched,
+];
 
+fn validate_order_type(order_type: OrderType) -> Result<(), OrderDeniedReason> {
+    if !KRAKEN_FUTURES_SUPPORTED_ORDER_TYPES.contains(&order_type) {
+        return Err(OrderDeniedReason::UnsupportedOrderType { order_type });
+    }
+
+    Ok(())
+}
+
+fn validate_client_order_id(client_order_id: ClientOrderId) -> Result<(), OrderDeniedReason> {
+    let len = client_order_id.as_str().len();
     if len > KRAKEN_FUTURES_MAX_CLIENT_ORDER_ID_LEN {
         return Err(OrderDeniedReason::InvalidClientOrderId {
             detail: format!(
@@ -2434,6 +2564,7 @@ fn attribute_orders_status_reports(
         let echoed = report
             .client_order_id
             .ok_or("it carries no client order ID")?;
+
         if unindexed
             .get(&echoed)
             .is_none_or(|venue_order_ids| venue_order_ids.len() != 1)

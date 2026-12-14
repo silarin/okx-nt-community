@@ -18,6 +18,7 @@
 #![cfg(not(all(feature = "simulation", madsim)))]
 
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     num::NonZeroUsize,
     process::{Command, Stdio},
@@ -42,7 +43,7 @@ use nautilus_finfeed::{
     http::{
         client::{FinFeedHttpClient, FinFeedHttpConfig},
         models::{Ohlcv, Quote},
-        query::HistoryQuery,
+        query::{HistoryQuery, PAGE_LIMIT_MAX},
     },
     instruments::FinFeedInstrumentSelection,
 };
@@ -61,19 +62,23 @@ use super::dst::{assert_request, bind_peer, read_request, start_peer};
 
 const QUOTE_MARKET: &str = "100KT-METEOR-STRIKE-IN-2026_NO";
 const QUOTE_DATE: &str = "2026-10-28";
+const CURL_OUTPUT_SEPARATOR: char = '\x1e';
 const BAR_ATTEMPTS: u64 = 9;
-const BAR_MARKET: &str = "2026-BALANCE-OF-POWER-D-SENATE-D-HOUSE-949_NO";
+const LIVE_GET_INTERVAL: Duration = Duration::from_secs(10);
 
 #[tokio::test]
 #[ignore = "requires scoped credential stdin; at most four serial production GETs, no retries"]
 async fn bounded_quote_history_matches_received_provider_rows() {
     let _logging = logging();
     let market = QUOTE_MARKET;
-    let path =
-        format!("/v1/activity/POLYMARKET/{market}/history/quotes?date={QUOTE_DATE}&limit=10000");
-    let (control_path, query) = quote_control();
+    let (path, _) = quote_control(PAGE_LIMIT_MAX);
+    let (control_path, query) = quote_control(100);
     let start = query.time_start.unwrap();
-    let end = query.time_end.unwrap();
+    let end = query
+        .time_end
+        .unwrap()
+        .checked_sub(jiff::Span::new().nanoseconds(100))
+        .unwrap();
     let (mut http, mut captures, peer) =
         recording_peer(market, vec![path.clone(), control_path], 4, 600).await;
 
@@ -140,11 +145,11 @@ async fn bounded_quote_history_matches_received_provider_rows() {
     let raw: Vec<Quote> = serde_json::from_slice(&source.body).unwrap();
     assert!(
         !raw.is_empty(),
-        "source unavailable: empty whole-date quote response"
+        "source unavailable: empty covering-hour quote response"
     );
     assert!(
-        raw.len() < 10_000,
-        "source saturated: native conversion must reject this date"
+        source.cursors.is_empty(),
+        "source returned a continuation cursor for the single-hour quote request"
     );
     let mut selected: Vec<_> = raw
         .iter()
@@ -201,7 +206,7 @@ async fn bounded_quote_history_matches_received_provider_rows() {
 
     assert!(receiver.try_recv().is_err());
     println!(
-        "Native quotes: {} raw date rows, three exact delivered ticks in [{start}, {end}], four GETs including control, no completeness claim",
+        "Native quotes: {} raw covering-hour rows, three exact delivered ticks in [{start}, {end}], four GETs including control, no completeness claim",
         raw.len()
     );
 }
@@ -210,7 +215,16 @@ async fn bounded_quote_history_matches_received_provider_rows() {
 #[ignore = "requires scoped credential stdin; at most eighteen serial production GETs, no retries"]
 async fn bounded_closed_bar_publication_and_reconnect() {
     let _logging = logging();
-    let market = BAR_MARKET;
+    let market = std::env::var("FINFEED_BAR_OUTCOME").expect("Polymarket outcome ID required");
+    let market = market.as_str();
+    assert!(
+        (market.ends_with("_YES") || market.ends_with("_NO"))
+            && market
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')),
+        "expected a URL-safe FinFeed Polymarket Yes/No outcome ID"
+    );
+
     let path = format!("/v1/ohlcv/POLYMARKET/{market}/latest?period_id=1SEC&limit=101");
     let (mut http, mut captures, peer) = recording_peer(
         market,
@@ -262,6 +276,8 @@ async fn bounded_closed_bar_publication_and_reconnect() {
         instrument.price_precision(),
         instrument.size_precision(),
     );
+    // Give the source time to close a new period while the client is offline
+    tokio::time::sleep(LIVE_GET_INTERVAL).await;
     let reconnected = get_atomic_clock_realtime().get_time_ns();
     client.connect().await.unwrap();
 
@@ -301,8 +317,11 @@ async fn bounded_closed_bar_publication_and_reconnect() {
     );
 }
 
+#[rstest]
+#[case(100)]
+#[case(PAGE_LIMIT_MAX)]
 #[tokio::test]
-async fn covering_hour_control_matches_admitted_wire_selector() {
+async fn covering_hour_control_matches_admitted_wire_selector(#[case] limit: u32) {
     let (peer, http) = start_peer(vec![(
         200,
         "",
@@ -311,26 +330,28 @@ async fn covering_hour_control_matches_admitted_wire_selector() {
     .await;
     let client =
         FinFeedHttpClient::new(Some(SecretString::from("test-api-key")), http.clone()).unwrap();
-    let (path, query) = quote_control();
+    let (path, query) = quote_control(limit);
     client
         .get_quotes_history("POLYMARKET", QUOTE_MARKET, &query)
         .await
         .unwrap();
     let requests = peer.await.unwrap();
+
+    assert_eq!(query.limit, limit);
     assert_eq!(requests.len(), 1);
     assert_request(&requests[0], &path, &http);
 }
 
-fn quote_control() -> (String, HistoryQuery) {
+fn quote_control(limit: u32) -> (String, HistoryQuery) {
     let path = format!(
-        "/v1/activity/POLYMARKET/{QUOTE_MARKET}/history/quotes?time_start={QUOTE_DATE}T00%3A00%3A00.0000000Z&time_end={QUOTE_DATE}T01%3A00%3A00.0000000Z&limit=100"
+        "/v1/activity/POLYMARKET/{QUOTE_MARKET}/history/quotes?time_start={QUOTE_DATE}T00%3A00%3A00.0000000Z&time_end={QUOTE_DATE}T01%3A00%3A00.0000000Z&limit={limit}"
     );
 
     let query = HistoryQuery {
         date: None,
         time_start: Some(format!("{QUOTE_DATE}T00:00:00Z").parse().unwrap()),
         time_end: Some(format!("{QUOTE_DATE}T01:00:00Z").parse().unwrap()),
-        limit: 100,
+        limit,
     };
 
     (path, query)
@@ -400,8 +421,9 @@ fn assert_bars(
             assert_eq!(price.precision, price_precision);
         }
 
-        assert!(
-            rows.iter().any(|(started, row)| {
+        let (started, row) = rows
+            .iter()
+            .find(|(started, row)| {
                 let rounded = row.volume_traded.round_dp_with_strategy(
                     u32::from(size_precision),
                     RoundingStrategy::MidpointNearestEven,
@@ -423,8 +445,14 @@ fn assert_bars(
                         || (row.volume_traded < Decimal::from(500_000_000)
                             && (rounded - row.volume_traded).abs()
                                 <= row.volume_traded * Decimal::new(1, 15)))
-            }),
-            "published bar has no matching completed returned provider period: {bar:?}"
+            })
+            .unwrap_or_else(|| {
+                panic!("published bar has no matching completed returned provider period: {bar:?}")
+            });
+
+        println!(
+            "Matched {bar_type} at {} to GET at {started}: {row:?}",
+            bar.ts_event
         );
 
         watermark = bar.ts_event;
@@ -459,7 +487,7 @@ fn bar_comparison_rejects_missing_replayed_or_corrupt_delivery(
     let row = &mut rows.as_array_mut().unwrap()[0];
     row["time_period_start"] = "2020-10-11T00:01:59Z".into();
     let body = serde_json::to_vec(&vec![row]).unwrap();
-    let id = to_instrument_id("POLYMARKET", BAR_MARKET).unwrap();
+    let id = to_instrument_id("POLYMARKET", "TEST-OUTCOME_NO").unwrap();
     let bar_type = BarType::from(format!("{id}-1-SECOND-LAST-EXTERNAL").as_str());
     let timestamp: UnixNanos = "2020-10-11T00:02:00Z".parse().unwrap();
 
@@ -479,6 +507,7 @@ fn bar_comparison_rejects_missing_replayed_or_corrupt_delivery(
         path: "source".into(),
         started: timestamp,
         status: Some(200),
+        cursors: Vec::new(),
         body,
     };
 
@@ -522,6 +551,7 @@ fn bar_comparison_rejects_missing_replayed_or_corrupt_delivery(
             path: capture.path.clone(),
             started: timestamp,
             status: Some(200),
+            cursors: Vec::new(),
             body: serde_json::to_vec(&earlier).unwrap(),
         };
 
@@ -562,6 +592,7 @@ struct Capture {
     path: String,
     started: UnixNanos,
     status: Option<u16>,
+    cursors: Vec<String>,
     body: Vec<u8>,
 }
 
@@ -608,11 +639,11 @@ async fn recording_peer(
             );
             tokio::time::sleep_until(next).await;
             let started = get_atomic_clock_realtime().get_time_ns();
-            next = tokio::time::Instant::now() + Duration::from_secs(10);
+            next = tokio::time::Instant::now() + LIVE_GET_INTERVAL;
             println!("Production GET {attempt}/{budget}: {path}, start={started}");
             let url = format!("https://api.prediction-markets.finfeedapi.com{path}");
             let key = key.clone();
-            let (status, body) =
+            let (status, cursors, body) =
                 tokio::task::spawn_blocking(move || forward_get(&url, timeout, &key))
                     .await
                     .unwrap();
@@ -632,20 +663,35 @@ async fn recording_peer(
                 );
             }
 
+            let mut header = format!(
+                "HTTP/1.1 {} Captured\r\nContent-Length: {}\r\nConnection: close\r\n",
+                status.unwrap_or(504),
+                body.len()
+            );
+
+            for cursor in &cursors {
+                assert!(
+                    cursor
+                        .bytes()
+                        .all(|byte| byte.is_ascii_graphic() || byte == b' ' || byte == b'\t')
+                );
+                header.push_str("X-Next-Time-Start: ");
+                header.push_str(cursor);
+                header.push_str("\r\n");
+            }
+
+            header.push_str("\r\n");
+
             sender
                 .send(Capture {
                     path: path.to_owned(),
                     started,
                     status,
+                    cursors,
                     body: body.clone(),
                 })
                 .unwrap();
 
-            let header = format!(
-                "HTTP/1.1 {} Captured\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                status.unwrap_or(504),
-                body.len()
-            );
             let _ = stream.write_all(header.as_bytes()).await;
             let _ = stream.write_all(&body).await;
             let _ = stream.flush().await;
@@ -673,7 +719,11 @@ async fn recording_peer(
     (config, receiver, peer)
 }
 
-fn forward_get(url: &str, timeout: u64, key: &SecretString) -> (Option<u16>, Vec<u8>) {
+fn forward_get(url: &str, timeout: u64, key: &SecretString) -> (Option<u16>, Vec<String>, Vec<u8>) {
+    // Both the body and the response header JSON can contain newlines
+    let write_out =
+        format!("{CURL_OUTPUT_SEPARATOR}%{{http_code}}{CURL_OUTPUT_SEPARATOR}%{{header_json}}");
+
     let mut child = Command::new("curl")
         .args([
             "--disable",
@@ -694,7 +744,7 @@ fn forward_get(url: &str, timeout: u64, key: &SecretString) -> (Option<u16>, Vec
             "--url",
             url,
             "--write-out",
-            "\n%{http_code}",
+            &write_out,
         ])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -719,19 +769,59 @@ fn forward_get(url: &str, timeout: u64, key: &SecretString) -> (Option<u16>, Vec
             "Provider transport/deadline failure: curl exit={:?}, deadline={timeout}s, no provider HTTP status established",
             output.status.code()
         );
-        return (None, Vec::new());
+        return (None, Vec::new(), Vec::new());
     }
 
-    let split = output
-        .stdout
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .expect("curl status suffix required");
-    let status = std::str::from_utf8(&output.stdout[split + 1..])
+    let (status, cursors, body) = parse_forwarded_response(&output.stdout);
+    (Some(status), cursors, body.to_vec())
+}
+
+fn parse_forwarded_response(output: &[u8]) -> (u16, Vec<String>, &[u8]) {
+    let mut parts = output.rsplitn(3, |byte| *byte == CURL_OUTPUT_SEPARATOR as u8);
+    let mut headers: HashMap<String, Vec<String>> =
+        serde_json::from_slice(parts.next().expect("curl response header suffix required"))
+            .expect("curl 7.83 or newer required for response header JSON");
+    let status = std::str::from_utf8(parts.next().expect("curl status suffix required"))
         .unwrap()
         .parse()
         .unwrap();
-    (Some(status), output.stdout[..split].to_vec())
+    let body = parts.next().expect("curl response body frame required");
+
+    (
+        status,
+        headers
+            .remove("x-next-time-start")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|cursor| cursor.trim_end_matches('\r').to_owned())
+            .collect(),
+        body,
+    )
+}
+
+#[rstest]
+#[case(&[])]
+#[case(&["2026-10-11T01:00:00Z", "\r"])]
+fn forwarded_response_preserves_body_and_cursor_values(#[case] cursors: &[&str]) {
+    let mut headers = HashMap::from([("content-type", vec!["application/json"])]);
+    if !cursors.is_empty() {
+        headers.insert("x-next-time-start", cursors.to_vec());
+    }
+
+    let suffix = serde_json::to_string_pretty(&headers).unwrap();
+    let output = format!("[\n]{CURL_OUTPUT_SEPARATOR}200{CURL_OUTPUT_SEPARATOR}{suffix}");
+
+    assert_eq!(
+        parse_forwarded_response(output.as_bytes()),
+        (
+            200,
+            cursors
+                .iter()
+                .map(|cursor| cursor.trim_ascii().to_owned())
+                .collect(),
+            &b"[\n]"[..]
+        )
+    );
 }
 
 async fn finish_captures(

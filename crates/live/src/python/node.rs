@@ -63,13 +63,10 @@ use nautilus_system::get_global_pyo3_registry;
 #[cfg(feature = "examples")]
 use nautilus_testkit::{DataTester, DataTesterConfig, ExecTester, ExecTesterConfig};
 #[cfg(feature = "examples")]
-use nautilus_trading::examples::{
-    actors::{BookImbalanceActor, BookImbalanceActorConfig},
-    strategies::{
-        CompositeMarketMaker, CompositeMarketMakerConfig, DeltaNeutralVol, DeltaNeutralVolConfig,
-        EmaCross, EmaCrossConfig, GridMarketMaker, GridMarketMakerConfig, HurstVpinDirectional,
-        HurstVpinDirectionalConfig,
-    },
+use nautilus_trading::examples::strategies::{
+    CompositeMarketMaker, CompositeMarketMakerConfig, DeltaNeutralVol, DeltaNeutralVolConfig,
+    EmaCross, EmaCrossConfig, GridMarketMaker, GridMarketMakerConfig, HurstVpinDirectional,
+    HurstVpinDirectionalConfig, OrderBookImbalance, OrderBookImbalanceConfig,
 };
 use nautilus_trading::{
     ImportableControllerConfig, ImportableExecutionAlgorithmConfig, ImportableStrategyConfig,
@@ -95,7 +92,7 @@ use crate::{
         LiveDataEngineConfig, LiveExecutionEngineConfig, LiveNodeConfig, LiveRiskEngineConfig,
         PluginConfig,
     },
-    node::{LiveNode, LiveNodeHandle, NodeRunMode, config::RoutingConfig},
+    node::{LiveNode, LiveNodeHandle, NodeRunMode, ProcessOwner, config::RoutingConfig},
     python::config::{coerce_json_config, json_value_to_py},
 };
 
@@ -105,13 +102,14 @@ use crate::{
 /// remainder of a hosted run. Every method then fails with a clear error rather than aliasing the
 /// node the run future is driving. Capture `cache`, `portfolio`, and `handle` before starting a
 /// hosted run; each is an independent handle that stays usable while the node runs.
-#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNode", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNode", unsendable)]
 #[derive(Debug)]
 pub struct PyLiveNode {
+    // Drop Python clients while the Rust node still owns the process slot
+    clients: PythonClients,
     inner: Rc<RefCell<Option<LiveNode>>>,
     handle: LiveNodeHandle,
-    clients: PythonClients,
 }
 
 impl PyLiveNode {
@@ -121,9 +119,9 @@ impl PyLiveNode {
         let handle = node.handle();
 
         Self {
+            clients: PythonClients::default(),
             inner: Rc::new(RefCell::new(Some(node))),
             handle,
-            clients: PythonClients::default(),
         }
     }
 
@@ -158,8 +156,8 @@ impl PyLiveNode {
 ///
 /// Stays valid for the node's whole lifetime, including while a hosted run owns the node, and is
 /// safe to call from any thread or from a signal handler.
-#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNodeHandle", frozen)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyo3::pyclass(module = "nautilus_trader.live", name = "LiveNodeHandle", frozen)]
 #[derive(Clone, Debug)]
 pub struct PyLiveNodeHandle {
     inner: LiveNodeHandle,
@@ -237,7 +235,6 @@ impl BlockingWake {
             };
 
             let timeout = self.signal.wait_for(&mut woken, remaining);
-
             if timeout.timed_out() && !*woken {
                 return false;
             }
@@ -463,7 +460,6 @@ impl HostWakePump {
         };
 
         let mut thread = Some(thread);
-
         let result = match py {
             Some(py) => py.detach(|| thread.take().expect("thread presence checked").join()),
             None => Python::try_attach(|py| {
@@ -546,7 +542,6 @@ impl PyNodeRun {
         let handle = node.handle();
         let mut node = Box::new(node);
         let node_ptr = SendPtr(std::ptr::from_mut::<LiveNode>(node.as_mut()));
-
         let future: Pin<Box<dyn Future<Output = anyhow::Result<()>>>> = Box::pin(async move {
             let ptr = node_ptr;
             // SAFETY: the node is boxed, so its address is stable for as long as this type owns
@@ -839,7 +834,8 @@ impl PyLiveNode {
     ///
     /// # Errors
     ///
-    /// Returns an error if kernel construction fails.
+    /// Returns an error if kernel construction fails or another live node exists or is being
+    /// built in the process.
     #[staticmethod]
     #[pyo3(name = "build")]
     #[pyo3(signature = (name, config=None, *, data_factories=None, exec_factories=None))]
@@ -850,8 +846,11 @@ impl PyLiveNode {
         data_factories: Option<Bound<'_, PyDict>>,
         exec_factories: Option<Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
-        PyLiveNodeBuilder::py_from_config(py, name, config, data_factories, exec_factories)?
-            .py_build()
+        let process_owner = LiveNode::acquire_process().map_err(to_pyruntime_err)?;
+        let builder =
+            PyLiveNodeBuilder::py_from_config(py, name, config, data_factories, exec_factories)?;
+        let operation = builder.begin_operation()?;
+        builder.build_with_process_owner(operation, &process_owner)
     }
 
     /// Creates a new `LiveNodeBuilder` for fluent configuration.
@@ -1065,15 +1064,16 @@ impl PyLiveNode {
             wake_pump,
             self.clients.clone(),
         );
+
         HOSTED_RUN_ACTIVE.set(true);
 
         driver.call1(py, (Py::new(py, run)?,))
     }
 
-    /// Run the live node with automatic shutdown handling.
+    /// Runs the live node on its owning thread until shutdown.
     ///
-    /// This method starts the node, runs indefinitely, and handles graceful shutdown
-    /// on interrupt signals.
+    /// The node handles interrupt signals on the Python main thread. On a worker thread,
+    /// the host owns process signals and can request graceful shutdown with `handle().stop()`.
     ///
     /// # Thread Safety
     ///
@@ -1112,10 +1112,7 @@ impl PyLiveNode {
             )?;
             let event_loop = asyncio.call_method0("new_event_loop")?;
             let signal = py.import("signal")?;
-            let threading = py.import("threading")?;
-            let is_main = threading
-                .call_method0("current_thread")?
-                .is(&threading.call_method0("main_thread")?);
+            let is_main = is_main_python_thread(py)?;
 
             let mut handlers = Vec::new();
 
@@ -1142,43 +1139,7 @@ impl PyLiveNode {
             return finish_owned_run(&event_loop, &signal, handlers, result);
         }
 
-        if this.node()?.is_running() {
-            return Err(to_pyruntime_err("LiveNode is already running"));
-        }
-
-        // Get a handle for coordinating with the signal checker
-        let handle = this.node()?.handle();
-
-        // Import signal module
-        let signal_module = py.import("signal")?;
-        let original_handler =
-            signal_module.call_method1("signal", (2, signal_module.getattr("SIG_DFL")?))?; // Save original SIGINT handler (signal 2)
-
-        // Set up a custom signal handler that uses our handle
-        let handle_for_signal = handle;
-
-        let signal_callback = new_sync_py_callback(
-            py,
-            move |_args: &pyo3::Bound<'_, PyTuple>,
-                  _kwargs: Option<&pyo3::Bound<'_, PyDict>>|
-                  -> PyResult<()> {
-                log::info!("Python signal handler called");
-                handle_for_signal.stop();
-                Ok(())
-            },
-        )?;
-
-        // Install our signal handler
-        signal_module.call_method1("signal", (2, signal_callback))?;
-
-        // Run the node and restore signal handler afterward
-        let mut node = this.node_mut()?;
-        let result = run_live_node_detached(py, &mut node);
-
-        // Restore original signal handler
-        signal_module.call_method1("signal", (2, original_handler))?;
-
-        result
+        run_native_node(py, &this)
     }
 
     /// Stop the live node.
@@ -1210,7 +1171,6 @@ impl PyLiveNode {
         }
 
         let mut node = self.node_mut()?;
-
         let stop_result = if node.is_running() {
             stop_live_node_detached(py, &mut node)
         } else {
@@ -1243,7 +1203,6 @@ impl PyLiveNode {
         log::debug!("`add_actor` with a constructed instance");
 
         let actor = actor.clone().unbind();
-
         let actor_id = Python::attach(|py| {
             let actor = actor.bind(py);
             let config = actor
@@ -1359,10 +1318,10 @@ impl PyLiveNode {
                     && let Some(claims) =
                         extract_external_order_instrument_ids_config_attr(config_obj)?
                 {
-                    py_strategy_ref.set_external_order_instrument_ids(Some(claims));
+                    py_strategy_ref.set_external_order_instrument_ids(Some(claims))?;
                 }
 
-                let claims = py_strategy_ref.external_order_instrument_ids();
+                let claims = py_strategy_ref.external_order_instrument_ids()?;
                 let oms_type = config_obj
                     .as_ref()
                     .and_then(|cfg| cfg.getattr("oms_type").ok())
@@ -1376,6 +1335,7 @@ impl PyLiveNode {
 
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
+
         if let Some(claims) = &external_order_instrument_ids {
             self.node_mut()?
                 .register_external_order_claims(strategy_id, claims)
@@ -1476,7 +1436,7 @@ impl PyLiveNode {
             .kernel_mut()
             .trader
             .borrow_mut()
-            .add_py_execution_algorithm_instance(py_exec_algorithm, &exec_algorithm)
+            .add_py_execution_algorithm_instance(py_exec_algorithm)
             .map_err(to_pyruntime_err)?;
 
         log::info!("Registered Python exec algorithm {exec_algorithm_id}");
@@ -1577,16 +1537,16 @@ impl LiveNode {
     /// Requires an initialized Python interpreter with the strategy and configuration
     /// modules on its import path.
     ///
-    /// # Panics
-    ///
-    /// Panics if Python has not been initialized.
-    ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The node is not idle.
     /// - The strategy or configuration path is invalid.
     /// - Python import, construction, or registration fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if Python has not been initialized.
     pub fn add_python_strategy_from_config(
         &mut self,
         config: &ImportableStrategyConfig,
@@ -1622,7 +1582,6 @@ impl LiveNode {
                 .map_err(|e| anyhow::anyhow!("Failed to get class {class_name}: {e}"))?;
 
             let config_instance = create_config_instance(py, &config.config_path, &config.config)?;
-
             let python_strategy = if let Some(config_obj) = config_instance {
                 strategy_class.call1((config_obj,))?
             } else {
@@ -1657,7 +1616,7 @@ impl LiveNode {
             if let Some(config_obj) = config_obj.as_ref()
                 && let Some(claims) = extract_external_order_instrument_ids_config_attr(config_obj)?
             {
-                py_strategy_ref.set_external_order_instrument_ids(Some(claims));
+                py_strategy_ref.set_external_order_instrument_ids(Some(claims))?;
             }
 
             Ok(())
@@ -1673,12 +1632,13 @@ impl LiveNode {
                     .map_err(Into::<PyErr>::into)
                     .map_err(|e| anyhow::anyhow!("Failed to extract PyStrategy: {e}"))?;
 
-                Ok(py_strategy_ref.external_order_instrument_ids())
+                Ok(py_strategy_ref.external_order_instrument_ids()?)
             })
             .map_err(to_pyruntime_err)?;
 
         let external_order_instrument_ids =
             external_order_instrument_ids.filter(|claims| !claims.is_empty());
+
         if let Some(claims) = &external_order_instrument_ids {
             self.register_external_order_claims(strategy_id, claims)
                 .map_err(to_pyruntime_err)?;
@@ -1751,7 +1711,7 @@ impl LiveNode {
             self.kernel_mut()
                 .trader
                 .borrow_mut()
-                .add_py_execution_algorithm_instance(py_execution_algorithm, &python_exec_algorithm)
+                .add_py_execution_algorithm_instance(py_execution_algorithm)
                 .map_err(to_pyruntime_err)?
         } else {
             // Phase 2: Register the DataActor-backed algorithm through the trader's single Python
@@ -1802,7 +1762,6 @@ fn finish_owned_run<'py>(
     result: PyResult<()>,
 ) -> PyResult<()> {
     let mut errors: Vec<PyErr> = result.err().into_iter().collect();
-
     if let Err(e) = event_loop.call_method0("close") {
         errors.push(e);
     }
@@ -1823,6 +1782,39 @@ fn finish_owned_run<'py>(
     }
 }
 
+fn run_native_node(py: Python<'_>, this: &PyLiveNode) -> PyResult<()> {
+    let mut node = this.node_mut()?;
+    if node.is_running() {
+        return Err(to_pyruntime_err("LiveNode is already running"));
+    }
+
+    if !is_main_python_thread(py)? {
+        return run_live_node_detached(py, &mut node, NodeRunMode::Hosted);
+    }
+
+    let signal = py.import("signal")?;
+    let signum = signal.getattr("SIGINT")?;
+    let handle = node.handle();
+
+    let callback = new_sync_py_callback(py, move |_args, _kwargs| {
+        log::info!("Python signal handler called");
+        handle.stop();
+        Ok(())
+    })?;
+
+    let original = signal.call_method1("signal", (&signum, callback))?;
+    let result = run_live_node_detached(py, &mut node, NodeRunMode::Owned);
+    signal.call_method1("signal", (signum, original))?;
+    result
+}
+
+fn is_main_python_thread(py: Python<'_>) -> PyResult<bool> {
+    let threading = py.import("threading")?;
+    let current = threading.call_method0("current_thread")?;
+    let main = threading.call_method0("main_thread")?;
+    Ok(current.is(&main))
+}
+
 fn new_sync_py_callback<F>(py: Python<'_>, closure: F) -> PyResult<Bound<'_, PyCFunction>>
 where
     F: Fn(&Bound<'_, PyTuple>, Option<&Bound<'_, PyDict>>) -> PyResult<()> + Send + Sync + 'static,
@@ -1831,19 +1823,18 @@ where
 }
 
 #[allow(unsafe_code)]
-fn run_live_node_detached(py: Python<'_>, node: &mut LiveNode) -> PyResult<()> {
+fn run_live_node_detached(py: Python<'_>, node: &mut LiveNode, mode: NodeRunMode) -> PyResult<()> {
     let node_ptr = SendPtr(std::ptr::from_mut::<LiveNode>(node));
 
-    // SAFETY: `py_run` holds the only mutable reference to `LiveNode` until
-    // `run()` returns, and the detached closure completes before `py_run` can
-    // access `node` again.
+    // SAFETY: the caller holds the only mutable reference to `LiveNode`, and the detached
+    // closure completes on the calling thread before the caller can access `node` again.
     unsafe {
         py.detach(move || {
             let ptr = node_ptr;
-            get_runtime().block_on(async { (*ptr.0).run().await })
+            get_runtime().block_on(async { (*ptr.0).run_with_mode(mode).await })
         })
     }
-    .map_err(to_pyruntime_err)
+    .map_err(|e| to_pyruntime_err(format_args!("{e:#}")))
 }
 
 #[allow(unsafe_code)]
@@ -1887,7 +1878,6 @@ fn create_python_exec_algorithm(
                 .map_err(|e| anyhow::anyhow!("Failed to get class {class_name}: {e}"))?;
 
             let config_instance = create_config_instance(py, &config.config_path, &config.config)?;
-
             let python_exec_algorithm = if let Some(config_obj) = config_instance.clone() {
                 algo_class.call1((config_obj,))?
             } else {
@@ -1914,7 +1904,7 @@ fn prepare_python_exec_algorithm(
         }
 
         py_exec_algorithm_ref.set_python_instance(algorithm)?;
-        let actor_id = ActorId::new(py_exec_algorithm_ref.exec_algorithm_id().inner());
+        let actor_id = ActorId::new(py_exec_algorithm_ref.exec_algorithm_id()?.inner());
 
         return Ok((Some(py_exec_algorithm_ref.clone()), actor_id));
     }
@@ -1927,21 +1917,21 @@ fn prepare_python_exec_algorithm(
     // Extract ID from config: prefer exec_algorithm_id, fall back to actor_id
     if let Some(config_obj) = config {
         if let Some(actor_id) = extract_exec_algorithm_actor_id(config_obj)? {
-            py_data_actor_ref.set_actor_id(actor_id);
+            py_data_actor_ref.set_actor_id(actor_id)?;
         }
 
         if let Some(val) = extract_bool_config_attr(config_obj, "log_events") {
-            py_data_actor_ref.set_log_events(val);
+            py_data_actor_ref.set_log_events(val)?;
         }
 
         if let Some(val) = extract_bool_config_attr(config_obj, "log_commands") {
-            py_data_actor_ref.set_log_commands(val);
+            py_data_actor_ref.set_log_commands(val)?;
         }
     }
 
     py_data_actor_ref.set_python_instance(algorithm)?;
 
-    let actor_id = py_data_actor_ref.actor_id();
+    let actor_id = py_data_actor_ref.actor_id()?;
 
     Ok((None, actor_id))
 }
@@ -2014,7 +2004,6 @@ fn create_config_instance<'py>(
 
     // Convert config dict to Python dict
     let py_dict = PyDict::new(py);
-
     for (key, value) in config {
         let py_value = config_value_to_py(py, key, value)?;
         py_dict.set_item(key, py_value)?;
@@ -2037,7 +2026,6 @@ fn create_config_instance<'py>(
 
                     for (key, value) in config {
                         let py_value = config_value_to_py(py, key, value)?;
-
                         if let Err(setattr_err) = instance.setattr(key, py_value) {
                             anyhow::bail!("Failed to set attribute {key}: {setattr_err}");
                         }
@@ -2147,7 +2135,6 @@ type BuiltinStrategyRegister = for<'py> fn(&mut LiveNode, &Bound<'py, PyAny>) ->
 #[cfg(feature = "examples")]
 fn builtin_actor_register(type_name: &str) -> Option<BuiltinActorRegister> {
     match type_name {
-        "BookImbalanceActor" => Some(register_book_imbalance_actor),
         "DataTester" => Some(register_data_tester),
         _ => None,
     }
@@ -2162,6 +2149,7 @@ fn builtin_strategy_register(type_name: &str) -> Option<BuiltinStrategyRegister>
         "ExecTester" => Some(register_exec_tester),
         "GridMarketMaker" => Some(register_grid_market_maker),
         "HurstVpinDirectional" => Some(register_hurst_vpin_directional),
+        "OrderBookImbalance" => Some(register_orderbook_imbalance),
         _ => None,
     }
 }
@@ -2210,9 +2198,9 @@ fn register_hurst_vpin_directional(node: &mut LiveNode, config: &Bound<'_, PyAny
 }
 
 #[cfg(feature = "examples")]
-fn register_book_imbalance_actor(node: &mut LiveNode, config: &Bound<'_, PyAny>) -> PyResult<()> {
-    let config = config.extract::<BookImbalanceActorConfig>()?;
-    node.add_actor(BookImbalanceActor::from_config(config))
+fn register_orderbook_imbalance(node: &mut LiveNode, config: &Bound<'_, PyAny>) -> PyResult<()> {
+    let config = config.extract::<OrderBookImbalanceConfig>()?;
+    node.add_strategy(OrderBookImbalance::from_config(config).map_err(to_pyvalue_err)?)
         .map_err(to_pyruntime_err)
 }
 
@@ -2225,8 +2213,8 @@ fn register_data_tester(node: &mut LiveNode, config: &Bound<'_, PyAny>) -> PyRes
 
 /// Python wrapper for `LiveNodeBuilder` that uses interior mutability
 /// to work around PyO3's shared ownership model.
-#[pyclass(name = "LiveNodeBuilder", module = "nautilus_trader.live", unsendable)]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.live")]
+#[pyclass(name = "LiveNodeBuilder", module = "nautilus_trader.live", unsendable)]
 pub struct PyLiveNodeBuilder {
     clients: PythonClients,
     state: Rc<Cell<PyLiveNodeBuilderState>>,
@@ -2297,19 +2285,19 @@ impl PyLiveNodeBuilder {
         self.update_builder(|builder| builder.with_save_state(save_state))
     }
 
-    #[pyo3(name = "with_timeout_connection")]
-    fn py_with_timeout_connection(&self, timeout_secs: u64) -> PyResult<Self> {
-        self.update_builder(|builder| builder.with_timeout_connection(timeout_secs))
+    #[pyo3(name = "with_timeout_connection_secs")]
+    fn py_with_timeout_connection_secs(&self, timeout_secs: u64) -> PyResult<Self> {
+        self.update_builder(|builder| builder.with_timeout_connection_secs(timeout_secs))
     }
 
-    #[pyo3(name = "with_timeout_reconciliation")]
-    fn py_with_timeout_reconciliation(&self, timeout_secs: u64) -> PyResult<Self> {
-        self.update_builder(|builder| builder.with_timeout_reconciliation(timeout_secs))
+    #[pyo3(name = "with_timeout_reconciliation_secs")]
+    fn py_with_timeout_reconciliation_secs(&self, timeout_secs: u64) -> PyResult<Self> {
+        self.update_builder(|builder| builder.with_timeout_reconciliation_secs(timeout_secs))
     }
 
-    #[pyo3(name = "with_timeout_portfolio")]
-    fn py_with_timeout_portfolio(&self, timeout_secs: u64) -> PyResult<Self> {
-        self.update_builder(|builder| builder.with_timeout_portfolio(timeout_secs))
+    #[pyo3(name = "with_timeout_portfolio_secs")]
+    fn py_with_timeout_portfolio_secs(&self, timeout_secs: u64) -> PyResult<Self> {
+        self.update_builder(|builder| builder.with_timeout_portfolio_secs(timeout_secs))
     }
 
     #[pyo3(name = "with_timeout_disconnection_secs")]
@@ -2320,11 +2308,6 @@ impl PyLiveNodeBuilder {
     #[pyo3(name = "with_delay_post_stop_secs")]
     fn py_with_delay_post_stop_secs(&self, delay_secs: u64) -> PyResult<Self> {
         self.update_builder(|builder| builder.with_delay_post_stop_secs(delay_secs))
-    }
-
-    #[pyo3(name = "with_delay_shutdown_secs")]
-    fn py_with_delay_shutdown_secs(&self, delay_secs: u64) -> PyResult<Self> {
-        self.update_builder(|builder| builder.with_delay_shutdown_secs(delay_secs))
     }
 
     #[pyo3(name = "with_reconciliation")]
@@ -2411,7 +2394,6 @@ impl PyLiveNodeBuilder {
             let registry = get_global_pyo3_registry();
             let is_custom =
                 python_client_factory_is_custom(py, factory.bind(py), "DataClientFactory")?;
-
             if is_custom {
                 config.extract::<crate::config::DataClientConfig>(py)?;
                 let client_name =
@@ -2471,7 +2453,6 @@ impl PyLiveNodeBuilder {
             }
 
             let builder = operation.take_builder()?;
-
             let updated_builder = match routing {
                 Some(routing) => builder.add_data_client_with_routing(
                     Some(client_name),
@@ -2502,7 +2483,6 @@ impl PyLiveNodeBuilder {
             let registry = get_global_pyo3_registry();
             let is_custom =
                 python_client_factory_is_custom(py, factory.bind(py), "ExecutionClientFactory")?;
-
             if is_custom {
                 config.extract::<crate::config::ExecutionClientConfig>(py)?;
                 let client_name =
@@ -2562,7 +2542,6 @@ impl PyLiveNodeBuilder {
             }
 
             let builder = operation.take_builder()?;
-
             let updated_builder = match routing {
                 Some(routing) => builder.add_exec_client_with_routing(
                     Some(client_name),
@@ -2612,28 +2591,9 @@ impl PyLiveNodeBuilder {
 
     #[pyo3(name = "build")]
     fn py_build(&self) -> PyResult<PyLiveNode> {
-        let mut operation = self.begin_operation()?;
-        let mut builder = operation.take_builder()?;
-
-        let node = match builder.build_in_place() {
-            Ok(node) => node,
-            Err(e) => {
-                Python::attach(|py| {
-                    if let Err(cleanup_error) = self.clients.finish(py) {
-                        log::error!(
-                            "Failed to clean up Python clients after build failure: {cleanup_error}"
-                        );
-                    }
-                });
-
-                operation.complete(builder);
-                return Err(to_pyruntime_err(e));
-            }
-        };
-
-        let mut node = PyLiveNode::new(node);
-        node.clients = self.clients.take();
-        Ok(node)
+        let operation = self.begin_operation()?;
+        let process_owner = LiveNode::acquire_process().map_err(to_pyruntime_err)?;
+        self.build_with_process_owner(operation, &process_owner)
     }
 
     fn __repr__(&self) -> String {
@@ -2656,6 +2616,33 @@ struct PyLiveNodeBuilderOperation<'a> {
 }
 
 impl PyLiveNodeBuilder {
+    fn build_with_process_owner(
+        &self,
+        mut operation: PyLiveNodeBuilderOperation<'_>,
+        process_owner: &Rc<ProcessOwner>,
+    ) -> PyResult<PyLiveNode> {
+        let mut builder = operation.take_builder()?;
+        let node = match builder.build_in_place(process_owner) {
+            Ok(node) => node,
+            Err(e) => {
+                Python::attach(|py| {
+                    if let Err(cleanup_error) = self.clients.finish(py) {
+                        log::error!(
+                            "Failed to clean up Python clients after build failure: {cleanup_error}"
+                        );
+                    }
+                });
+
+                operation.complete(builder);
+                return Err(to_pyruntime_err(e));
+            }
+        };
+
+        let mut node = PyLiveNode::new(node);
+        node.clients = self.clients.take();
+        Ok(node)
+    }
+
     fn begin_operation(&self) -> PyResult<PyLiveNodeBuilderOperation<'_>> {
         match self.state.replace(PyLiveNodeBuilderState::InProgress) {
             PyLiveNodeBuilderState::Ready(builder) => Ok(PyLiveNodeBuilderOperation {
@@ -2695,7 +2682,6 @@ impl Debug for PyLiveNodeBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Preserve the existing Python repr despite the internal state change
         let state = self.state.replace(PyLiveNodeBuilderState::InProgress);
-
         let result = match &state {
             PyLiveNodeBuilderState::Ready(builder) => write!(
                 f,
@@ -2797,7 +2783,7 @@ mod tests {
     use async_trait::async_trait;
     use indexmap::IndexMap;
     use nautilus_common::{
-        actor::DataActor,
+        actor::{DataActor, registry::try_get_actor_unchecked},
         cache::{
             CacheConfig, CacheView,
             database::{CacheDatabaseAdapter, CacheDatabaseFactory},
@@ -2817,11 +2803,13 @@ mod tests {
             MessagingSwitchboard, get_message_bus,
         },
         python::{
-            actor::PyDataActor, cache::get_global_cache_database_factory_registry,
-            msgbus::get_global_msgbus_factory_registry, wrappers::get_python_wrapper,
+            actor::{PyDataActor, PyDataActorInner},
+            cache::get_global_cache_database_factory_registry,
+            msgbus::get_global_msgbus_factory_registry,
+            wrappers::get_python_wrapper,
         },
         runner::{TradingCommandMessage, get_trading_cmd_sender},
-        testing::wait_until_async,
+        testing::{wait_until, wait_until_async},
     };
     use nautilus_core::{UUID4, UnixNanos};
     use nautilus_execution::engine::stubs::StubExecutionClient;
@@ -2839,7 +2827,10 @@ mod tests {
     use nautilus_testkit::cache::{TestCacheDatabase, TestCacheDatabaseControl};
     use nautilus_trading::{
         ImportableExecutionAlgorithmConfig, ImportableStrategyConfig, nautilus_strategy,
-        python::{algorithm::PyExecutionAlgorithm, strategy::PyStrategy},
+        python::{
+            algorithm::{PyExecutionAlgorithm, PyExecutionAlgorithmInner},
+            strategy::PyStrategy,
+        },
         strategy::{StrategyConfig, StrategyCore},
     };
     use parking_lot::Mutex;
@@ -2855,7 +2846,41 @@ mod tests {
         PyLiveNodeBuilderState, extract_exec_algorithm_actor_id, finish_owned_run,
         get_global_pyo3_registry,
     };
-    use crate::node::{NodeState, config::RoutingConfig};
+    use crate::node::{NodeRunMode, NodeState, config::RoutingConfig};
+
+    #[rstest]
+    fn test_python_run_on_worker_thread() {
+        Python::initialize();
+        let (send_handle, receive_handle) = mpsc::sync_channel(1);
+        let (send_result, receive_result) = mpsc::sync_channel(1);
+
+        let worker = thread::spawn(move || {
+            Python::attach(|py| {
+                let node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)
+                    .unwrap()
+                    .with_reconciliation(false)
+                    .with_delay_post_stop_secs(0)
+                    .build()
+                    .unwrap();
+                send_handle.send(node.handle()).unwrap();
+                let node = Py::new(py, PyLiveNode::new(node)).unwrap();
+                let result = PyLiveNode::py_run(node.bind(py), py);
+                node.borrow(py).py_dispose(py).unwrap();
+                send_result.send(result).unwrap();
+            });
+        });
+
+        let deadline = Duration::from_secs(10);
+        let handle = receive_handle.recv_timeout(deadline).unwrap();
+        wait_until(|| handle.is_running() || worker.is_finished(), deadline);
+        let ran = handle.is_running();
+        handle.stop();
+        receive_result.recv_timeout(deadline).unwrap().unwrap();
+        worker.join().unwrap();
+
+        assert!(ran);
+        assert_eq!(handle.state(), NodeState::Stopped);
+    }
 
     #[rstest]
     fn test_owned_run_cleanup_preserves_all_errors(
@@ -2893,7 +2918,6 @@ primary = KeyboardInterrupt("run failed")
             module.setattr("close_error", close_error).unwrap();
             module.setattr("restore_error", restore_error).unwrap();
             let primary = module.getattr("primary").unwrap();
-
             let result = if run_error {
                 Err(pyo3::PyErr::from_value(primary.clone()))
             } else {
@@ -2925,7 +2949,6 @@ primary = KeyboardInterrupt("run failed")
                 Ok(()) => Vec::new(),
                 Err(e) => {
                     let error = e.value(py);
-
                     let errors = if error.is_instance_of::<pyo3::exceptions::PyBaseExceptionGroup>()
                     {
                         error
@@ -2968,7 +2991,7 @@ primary = KeyboardInterrupt("run failed")
 
     static TEST_MSGBUS_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     #[pyo3::pyclass(name = "TestMessageBusFactory", from_py_object)]
     struct TestMessageBusFactory;
 
@@ -3053,7 +3076,6 @@ primary = KeyboardInterrupt("run failed")
             )
             .unwrap();
             let second_builder = Py::new(py, second_builder).unwrap();
-
             let result = match constructor {
                 "instance" => node.bind(py).call_method1("build", ("Extra",)),
                 "class" => py
@@ -3135,7 +3157,7 @@ primary = KeyboardInterrupt("run failed")
 
     static TEST_CACHE_DATABASE_FACTORY_CALLS: AtomicUsize = AtomicUsize::new(0);
 
-    #[derive(Debug, Clone)]
+    #[derive(Clone, Debug)]
     #[pyo3::pyclass(name = "TestCacheDatabaseFactory", from_py_object)]
     struct TestCacheDatabaseFactory {
         database: Arc<parking_lot::Mutex<Option<TestCacheDatabase>>>,
@@ -3210,17 +3232,15 @@ primary = KeyboardInterrupt("run failed")
             .unwrap()
             .py_with_reconciliation(false)
             .unwrap()
-            .py_with_timeout_connection(0)
+            .py_with_timeout_connection_secs(0)
             .unwrap()
-            .py_with_timeout_reconciliation(0)
+            .py_with_timeout_reconciliation_secs(0)
             .unwrap()
-            .py_with_timeout_portfolio(0)
+            .py_with_timeout_portfolio_secs(0)
             .unwrap()
             .py_with_timeout_disconnection_secs(0)
             .unwrap()
             .py_with_delay_post_stop_secs(0)
-            .unwrap()
-            .py_with_delay_shutdown_secs(0)
             .unwrap()
         })
     }
@@ -3333,6 +3353,35 @@ primary = KeyboardInterrupt("run failed")
 
         node.node_mut().unwrap().dispose();
         get_message_bus().borrow_mut().dispose();
+    }
+
+    #[rstest]
+    fn test_python_run_reports_cache_database_error_chain() {
+        get_global_cache_database_factory_registry()
+            .register(
+                "TestCacheDatabaseFactory".to_string(),
+                extract_test_cache_database_factory,
+            )
+            .unwrap();
+        Python::initialize();
+        let factory = TestCacheDatabaseFactory::new(None);
+        let node = state_factory_builder(&factory).py_build().unwrap();
+
+        let message = Python::attach(|py| {
+            let error = super::run_live_node_detached(
+                py,
+                &mut node.node_mut().unwrap(),
+                NodeRunMode::Hosted,
+            )
+            .unwrap_err();
+            node.py_dispose(py).unwrap();
+            error.value(py).to_string()
+        });
+
+        assert_eq!(
+            message,
+            "failed to create cache database backing: Test cache database unavailable"
+        );
     }
 
     #[rstest]
@@ -3634,12 +3683,7 @@ primary = KeyboardInterrupt("run failed")
 
     struct VenueLessDataClient {
         client_id: ClientId,
-    }
-
-    impl VenueLessDataClient {
-        fn new(client_id: ClientId) -> Self {
-            Self { client_id }
-        }
+        implicit_default: bool,
     }
 
     #[async_trait(?Send)]
@@ -3650,6 +3694,10 @@ primary = KeyboardInterrupt("run failed")
 
         fn venue(&self) -> Option<Venue> {
             None
+        }
+
+        fn allows_implicit_default_routing(&self) -> bool {
+            self.implicit_default
         }
 
         fn start(&mut self) -> anyhow::Result<()> {
@@ -3686,7 +3734,9 @@ primary = KeyboardInterrupt("run failed")
     }
 
     #[derive(Debug)]
-    struct VenueLessDataClientFactory;
+    struct VenueLessDataClientFactory {
+        implicit_default: bool,
+    }
 
     impl DataClientFactory for VenueLessDataClientFactory {
         fn create(
@@ -3696,7 +3746,10 @@ primary = KeyboardInterrupt("run failed")
             _cache: CacheView,
             _clock: Rc<RefCell<dyn Clock>>,
         ) -> anyhow::Result<Box<dyn DataClient>> {
-            Ok(Box::new(VenueLessDataClient::new(ClientId::from(name))))
+            Ok(Box::new(VenueLessDataClient {
+                client_id: ClientId::from(name),
+                implicit_default: self.implicit_default,
+            }))
         }
 
         fn name(&self) -> &'static str {
@@ -3716,7 +3769,9 @@ primary = KeyboardInterrupt("run failed")
         _py: Python<'_>,
         _factory: Py<pyo3::PyAny>,
     ) -> pyo3::PyResult<Box<dyn DataClientFactory>> {
-        Ok(Box::new(VenueLessDataClientFactory))
+        Ok(Box::new(VenueLessDataClientFactory {
+            implicit_default: true,
+        }))
     }
 
     #[expect(
@@ -3904,8 +3959,8 @@ def add_data_client():
                 Price::from("0.9000"),
                 Price::from("1.0500"),
                 Quantity::from("1000"),
-                UnixNanos::from(1_700_000_000_000_000_000u64),
-                UnixNanos::from(1_700_000_000_000_000_001u64),
+                UnixNanos::from(1_700_000_000_000_000_000_u64),
+                UnixNanos::from(1_700_000_000_000_000_001_u64),
             )
         }
     }
@@ -3977,7 +4032,7 @@ def add_data_client():
                 vec![Self::make_bar(bar_type)],
                 None,
                 None,
-                UnixNanos::from(1_700_000_000_000_000_002u64),
+                UnixNanos::from(1_700_000_000_000_000_002_u64),
                 None,
             );
 
@@ -4245,13 +4300,13 @@ class ClaimsStrategy(Strategy):
     #[case("ExecTester")]
     #[case("GridMarketMaker")]
     #[case("HurstVpinDirectional")]
+    #[case("OrderBookImbalance")]
     fn test_builtin_strategy_register_accepts_supported_names(#[case] type_name: &str) {
         assert!(super::builtin_strategy_register(type_name).is_some());
     }
 
     #[cfg(feature = "examples")]
     #[rstest]
-    #[case("BookImbalanceActor")]
     #[case("DataTester")]
     fn test_builtin_actor_register_accepts_supported_names(#[case] type_name: &str) {
         assert!(super::builtin_actor_register(type_name).is_some());
@@ -4340,7 +4395,7 @@ class ClaimsStrategy(Strategy):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(1)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -4368,8 +4423,12 @@ class ClaimsStrategy(Strategy):
                 .block_on(node.node_mut().unwrap().run())
                 .expect("native LiveNode run should stop cleanly"),
             ShutdownRunPath::PyO3 => Python::attach(|py| {
-                super::run_live_node_detached(py, &mut node.node_mut().unwrap())
-                    .expect("Python LiveNode run should stop cleanly");
+                super::run_live_node_detached(
+                    py,
+                    &mut node.node_mut().unwrap(),
+                    NodeRunMode::Owned,
+                )
+                .expect("Python LiveNode run should stop cleanly");
             }),
         }
 
@@ -4389,7 +4448,7 @@ class ClaimsStrategy(Strategy):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -4413,7 +4472,7 @@ class ClaimsStrategy(Strategy):
         });
 
         Python::attach(|py| {
-            super::run_live_node_detached(py, &mut node.node_mut().unwrap())
+            super::run_live_node_detached(py, &mut node.node_mut().unwrap(), NodeRunMode::Owned)
                 .expect("node should run cleanly");
         });
 
@@ -4524,7 +4583,6 @@ class ClaimsStrategy(Strategy):
         let (locked_tx, locked_rx) = mpsc::channel();
         let dependency_lock = Arc::new(Mutex::new(()));
         let dependency_lock_for_thread = dependency_lock.clone();
-
         let wake_thread = thread::spawn(move || {
             let _guard = dependency_lock_for_thread.lock();
             locked_tx.send(()).unwrap();
@@ -4654,8 +4712,7 @@ class ClaimsStrategy(Strategy):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_delay_shutdown_secs(0)
-            .with_timeout_connection(0)
+            .with_timeout_connection_secs(0)
             .with_timeout_disconnection_secs(0)
             .build()
             .map(PyLiveNode::new)
@@ -4686,50 +4743,63 @@ class ClaimsStrategy(Strategy):
     }
 
     #[rstest]
-    fn test_build_routes_venue_less_data_client_with_venue_routing() {
+    #[case::implicit_default(true, false, "IB")]
+    #[case::implicit_and_explicit_default(true, true, "IB")]
+    #[case::different_default(false, false, "DEFAULT")]
+    #[case::same_default(false, true, "IB")]
+    fn test_build_routes_venue_less_data_client(
+        #[case] implicit_default: bool,
+        #[case] ib_is_default: bool,
+        #[case] expected_default: &str,
+    ) {
         Python::initialize();
 
         let routing = RoutingConfig::builder()
+            .default(ib_is_default)
             .venues(vec!["IBIS".to_string()])
             .build();
-        let node = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
+        let builder = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
             .unwrap()
             .with_reconciliation(false)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .add_data_client_with_routing(
                 Some("IB".to_string()),
-                Box::new(VenueLessDataClientFactory),
+                Box::new(VenueLessDataClientFactory { implicit_default }),
                 Box::new(TestDataClientConfig),
                 routing,
             )
-            .unwrap()
-            .build();
+            .unwrap();
 
-        assert!(node.is_ok(), "build should succeed: {:?}", node.err());
-    }
+        let builder = if implicit_default || ib_is_default {
+            builder
+        } else {
+            builder
+                .add_data_client_with_routing(
+                    Some("DEFAULT".to_string()),
+                    Box::new(VenueLessDataClientFactory {
+                        implicit_default: false,
+                    }),
+                    Box::new(TestDataClientConfig),
+                    RoutingConfig::builder().default(true).build(),
+                )
+                .unwrap()
+        };
 
-    #[rstest]
-    fn test_build_routes_venue_less_data_client_with_default_and_venues() {
-        Python::initialize();
+        let node = builder.build().unwrap();
+        let mut engine = node.kernel().data_engine.borrow_mut();
 
-        let routing = RoutingConfig::builder()
-            .default(true)
-            .venues(vec!["IBIS".to_string()])
-            .build();
-        let node = LiveNode::builder(TraderId::from("TEST-001"), Environment::Sandbox)
-            .unwrap()
-            .with_reconciliation(false)
-            .with_timeout_connection(1)
-            .add_data_client_with_routing(
-                Some("IB".to_string()),
-                Box::new(VenueLessDataClientFactory),
-                Box::new(TestDataClientConfig),
-                routing,
-            )
-            .unwrap()
-            .build();
-
-        assert!(node.is_ok(), "build should succeed: {:?}", node.err());
+        assert_eq!(
+            engine
+                .get_client(None, Some(&Venue::from("IBIS")))
+                .map(|client| client.client_id),
+            Some(ClientId::from("IB")),
+        );
+        assert_eq!(
+            engine
+                .get_client(None, Some(&Venue::from("UNMAPPED")))
+                .map(|client| client.client_id),
+            Some(ClientId::from(expected_default)),
+        );
     }
 
     #[rstest]
@@ -4740,7 +4810,7 @@ class ClaimsStrategy(Strategy):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(1)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -4755,7 +4825,6 @@ class ClaimsStrategy(Strategy):
         let stop_returned = Arc::new(AtomicBool::new(false));
         let stop_returned_for_thread = stop_returned.clone();
         let mut gil_thread = None;
-
         Python::attach(|py| {
             gil_thread = Some(thread::spawn(move || {
                 attempt_tx
@@ -4800,7 +4869,7 @@ class ClaimsStrategy(Strategy):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .with_timeout_disconnection_secs(0)
             .add_data_client(
                 Some("TEST_DISCONNECT_FAILURE".to_string()),
@@ -4844,7 +4913,7 @@ class ClaimsStrategy(Strategy):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -4892,7 +4961,7 @@ class ClaimsStrategy(Strategy):
         });
 
         Python::attach(|py| {
-            super::run_live_node_detached(py, &mut node.node_mut().unwrap())
+            super::run_live_node_detached(py, &mut node.node_mut().unwrap(), NodeRunMode::Owned)
                 .expect("node should run cleanly");
         });
 
@@ -4919,7 +4988,7 @@ class ClaimsStrategy(Strategy):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -4939,8 +5008,8 @@ class ClaimsStrategy(Strategy):
             node.py_add_actor(&actor).expect("actor should register");
 
             let actor = actor.extract::<PyRef<PyDataActor>>().unwrap();
-            assert_eq!(actor.actor_id(), actor_id);
-            assert!(actor.is_registered());
+            assert_eq!(actor.actor_id().unwrap(), actor_id);
+            assert!(actor.is_registered().unwrap());
         });
 
         assert_eq!(
@@ -4962,7 +5031,7 @@ class ClaimsStrategy(Strategy):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -4980,7 +5049,7 @@ class ClaimsStrategy(Strategy):
                 error.to_string(),
                 "RuntimeError: Cannot add actor while node is running, add actors before running the node"
             );
-            assert!(!actor.is_registered());
+            assert!(!actor.is_registered().unwrap());
         });
 
         assert!(
@@ -5007,7 +5076,7 @@ class ClaimsStrategy(Strategy):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -5123,15 +5192,20 @@ class ClaimsStrategy(Strategy):
         register().unwrap();
         let error = register().unwrap_err();
 
-        let flags = Python::attach(|py| {
-            let wrapper = get_python_wrapper(ExecAlgorithmId::from("HOST-ALGO").into()).unwrap();
+        let flags = Python::attach(|_py| {
+            // The registration retains the wrapper under the algorithm ID
+            get_python_wrapper(ExecAlgorithmId::from("HOST-ALGO").into()).unwrap();
+
             if class == "NativeAlgorithm" {
-                let algorithm = wrapper.extract::<PyRef<PyExecutionAlgorithm>>(py).unwrap();
+                let algorithm =
+                    try_get_actor_unchecked::<PyExecutionAlgorithmInner>(&"HOST-ALGO".into())
+                        .unwrap();
                 let config = DataActor::config(&*algorithm);
                 (config.log_events, config.log_commands)
             } else {
-                let actor = wrapper.extract::<PyRef<PyDataActor>>(py).unwrap();
-                let config = &actor.config;
+                let actor =
+                    try_get_actor_unchecked::<PyDataActorInner>(&"HOST-ALGO".into()).unwrap();
+                let config = DataActor::config(&*actor);
                 (config.log_events, config.log_commands)
             }
         });
@@ -5242,6 +5316,7 @@ class ClaimsStrategy(Strategy):
         let mut node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)
             .unwrap()
             .with_reconciliation(false)
+            .with_delay_post_stop_secs(0)
             .build()
             .unwrap();
 
@@ -5497,7 +5572,7 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -5553,7 +5628,7 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -5665,7 +5740,7 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -5724,7 +5799,8 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             let is_registered = conflicting_strategy
                 .extract::<PyRef<PyStrategy>>()
                 .unwrap()
-                .is_registered();
+                .is_registered()
+                .unwrap();
 
             (error, is_registered)
         });
@@ -5771,7 +5847,7 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .build()
             .map(PyLiveNode::new)
             .unwrap();
@@ -5825,7 +5901,8 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             let is_registered = duplicate_strategy
                 .extract::<PyRef<PyStrategy>>()
                 .unwrap()
-                .is_registered();
+                .is_registered()
+                .unwrap();
 
             (error, is_registered)
         });
@@ -5868,13 +5945,14 @@ class NoConfigActorAlgorithm(ActorAlgorithm):
             response_sent_count.clone(),
             handler_visible_count.clone(),
         );
+
         let config = TestDataClientConfig;
 
         let node = LiveNode::builder(TraderId::from("TESTER-001"), Environment::Sandbox)
             .unwrap()
             .with_reconciliation(false)
             .with_delay_post_stop_secs(0)
-            .with_timeout_connection(1)
+            .with_timeout_connection_secs(1)
             .add_data_client(
                 Some("TEST_DATA".to_string()),
                 Box::new(factory),

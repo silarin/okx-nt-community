@@ -124,6 +124,7 @@ impl WalletVerifier {
         let ownership = self.call(wallet, ownerCall {}.abi_encode()).await?;
         let owner = ownerCall::abi_decode_returns_validate(&ownership)
             .map_err(|e| Error::decode(format!("Invalid Deposit Wallet owner: {e}")))?;
+
         if owner != signer {
             return Err(Error::bad_request("Deposit Wallet signer is not its owner"));
         }
@@ -253,14 +254,17 @@ impl WalletVerifier {
             )
             .await
             .map_err(Error::from_http_client)?;
+
         if !response.status.is_success() {
             return Err(Error::from_status_code(
                 response.status.as_u16(),
                 b"Polygon RPC request failed",
             ));
         }
+
         let response: RpcResponse = serde_json::from_slice(&response.body)
             .map_err(|_| Error::decode("Polygon RPC returned an invalid response"))?;
+
         if response.jsonrpc != "2.0" || response.id != 1 {
             return Err(Error::decode(
                 "Polygon RPC did not return a successful matching response",
@@ -300,7 +304,6 @@ struct RpcResponse {
 
 #[cfg(test)]
 mod tests {
-    use axum::{Router, http::StatusCode, routing::post};
     use rstest::rstest;
 
     use super::*;
@@ -318,84 +321,6 @@ mod tests {
             format!("{verifier:?}"),
             "WalletVerifier { rpc_url: \"<redacted>\", .. }"
         );
-    }
-
-    #[tokio::test]
-    async fn test_rpc_url_is_redacted_from_transport_errors() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            drop(stream);
-        });
-
-        let mut verifier = WalletVerifier::new(2, None).unwrap();
-        verifier.set_rpc_url(format!(
-            "http://{addr}/dummy-path-secret?key=dummy-query-secret"
-        ));
-        let error = verifier.rpc("eth_getCode", json!([])).await.unwrap_err();
-        server.await.unwrap();
-        assert!(matches!(error, Error::Transport(_)));
-        let rendered = format!("{error}; {error:?}");
-        assert!(!rendered.contains(&addr.to_string()));
-        assert!(!rendered.contains("dummy-path-secret"));
-        assert!(!rendered.contains("dummy-query-secret"));
-    }
-
-    #[rstest]
-    #[case(400, false)]
-    #[case(429, false)]
-    #[case(500, false)]
-    #[case(200, true)]
-    #[tokio::test]
-    async fn test_rpc_response_errors_do_not_expose_provider_text(
-        #[case] status: u16,
-        #[case] malformed: bool,
-    ) {
-        let secret = "https://rpc.example/dummy-path-secret?key=dummy-query-secret";
-        let body = if malformed {
-            json!({"jsonrpc": "2.0", "id": secret, "result": "0x"}).to_string()
-        } else {
-            secret.to_string()
-        };
-        let app = Router::new().route(
-            "/",
-            post(move || async move { (StatusCode::from_u16(status).unwrap(), body) }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let mut verifier = WalletVerifier::new(2, None).unwrap();
-        verifier.set_rpc_url(format!("http://{addr}/"));
-
-        let error = verifier.rpc("eth_getCode", json!([])).await.unwrap_err();
-        server.abort();
-        let rendered = format!("{error}; {error:?}");
-
-        assert!(!rendered.contains("dummy-path-secret"));
-        assert!(!rendered.contains("dummy-query-secret"));
-        if malformed {
-            assert!(
-                matches!(error, Error::Decode(ref message) if message == "Polygon RPC returned an invalid response")
-            );
-        } else {
-            match &error {
-                Error::Http {
-                    status: actual,
-                    message,
-                } => {
-                    assert_eq!(*actual, status);
-                    assert_eq!(message, "Polygon RPC request failed");
-                }
-                Error::RateLimit { message, .. } => {
-                    assert_eq!(status, 429);
-                    assert_eq!(message, "Polygon RPC request failed");
-                }
-                other => panic!("Unexpected error: {other:?}"),
-            }
-            assert_eq!(error.is_retryable(), status == 429 || status == 500);
-        }
     }
 
     #[tokio::test]

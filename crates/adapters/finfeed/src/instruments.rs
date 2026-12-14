@@ -30,7 +30,7 @@ use crate::{
     http::{
         client::FinFeedHttpClient,
         error::Error,
-        parse::{TOKEN_ID_KEY, parse_instrument},
+        parse::{TOKEN_ID_KEY, kalshi_identity, parse_instrument, parse_kalshi},
     },
 };
 
@@ -38,7 +38,7 @@ use crate::{
 ///
 /// IDs come from discovery or are supplied directly. Loading does not implicitly include
 /// other outcomes of the same market or event.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(
     feature = "python",
@@ -57,11 +57,11 @@ pub struct FinFeedInstrumentSelection {
 
 /// Loads and retains provider-owned definitions for caller publication.
 ///
-/// Startup loads replace the catalog only after every selection succeeds. Individual requests
+/// Startup loads replace the instrument cache only after every selection succeeds. Individual requests
 /// always fetch full metadata and replace only their requested definition after validation.
-/// Errors preserve the prior catalog. Returned definitions are the publication boundary;
+/// Errors preserve the prior cache. Returned definitions are the publication boundary;
 /// this provider does not own a message bus or a native adapter's instrument definitions.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct FinFeedInstrumentProvider {
     http: Arc<FinFeedHttpClient>,
     instruments: HashMap<InstrumentId, BinaryOption>,
@@ -80,8 +80,8 @@ impl FinFeedInstrumentProvider {
     /// Loads exactly the selected outcomes, in selection order, from fresh full metadata.
     ///
     /// Callers can build selections using the REST client's bounded listings or active IDs.
-    /// A successful load replaces the retained catalog, including removing prior selections.
-    /// Failures retain the prior catalog and return no definitions.
+    /// A successful load replaces the instrument cache, removing prior selections.
+    /// Failures retain the prior cache and return no definitions.
     ///
     /// # Errors
     ///
@@ -114,7 +114,7 @@ impl FinFeedInstrumentProvider {
         let mut instruments = HashMap::new();
         let mut loaded = Vec::with_capacity(ids.len());
         for instrument_id in ids {
-            let instrument = self.fetch(instrument_id, ts_init).await?;
+            let instrument = fetch_instrument(&self.http, instrument_id, ts_init).await?;
             check_duplicate_outcome(&instruments, &instrument)?;
             instruments.insert(instrument.id, instrument.clone());
             loaded.push(instrument);
@@ -140,7 +140,7 @@ impl FinFeedInstrumentProvider {
         instrument_id: InstrumentId,
         ts_init: UnixNanos,
     ) -> Result<BinaryOption, Error> {
-        let instrument = self.fetch(instrument_id, ts_init).await?;
+        let instrument = fetch_instrument(&self.http, instrument_id, ts_init).await?;
         check_duplicate_outcome(&self.instruments, &instrument)?;
         self.instruments.insert(instrument.id, instrument.clone());
         Ok(instrument)
@@ -151,28 +151,35 @@ impl FinFeedInstrumentProvider {
     pub fn get(&self, instrument_id: InstrumentId) -> Option<&BinaryOption> {
         self.instruments.get(&instrument_id)
     }
+}
 
-    async fn fetch(
-        &self,
-        instrument_id: InstrumentId,
-        ts_init: UnixNanos,
-    ) -> Result<BinaryOption, Error> {
-        let (exchange_id, market_id) = from_instrument_id(instrument_id)?;
-        let market = match self.http.get_market(&exchange_id, &market_id).await {
-            Err(Error::Http { status: 404, .. }) => return Err(Error::Unavailable(instrument_id)),
-            result => result?,
-        };
+pub(crate) async fn fetch_instrument(
+    http: &FinFeedHttpClient,
+    instrument_id: InstrumentId,
+    ts_init: UnixNanos,
+) -> Result<BinaryOption, Error> {
+    let (exchange_id, market_id) = from_instrument_id(instrument_id)?;
+    let market = match http.get_market(&exchange_id, &market_id).await {
+        Err(Error::Http { status: 404, .. }) => return Err(Error::Unavailable(instrument_id)),
+        result => result?,
+    };
 
-        if market.exchange_id.as_deref() != Some(exchange_id.as_str())
-            || market.market_id.as_deref() != Some(market_id.as_str())
-        {
-            return Err(Error::Definition {
-                exchange_id,
-                market_id,
-                field: "identity",
-                reason: "does not match the requested outcome",
-            });
-        }
+    if market.exchange_id.as_deref() != Some(exchange_id.as_str())
+        || market.market_id.as_deref() != Some(market_id.as_str())
+    {
+        return Err(Error::Definition {
+            exchange_id,
+            market_id,
+            field: "identity",
+            reason: "does not match the requested outcome",
+        });
+    }
+
+    if exchange_id == "KALSHI" {
+        let (ticker, event_ticker) = kalshi_identity(&market)?;
+        let (native, event) = http.kalshi_metadata(&ticker, &event_ticker).await?;
+        parse_kalshi(&market, &native, &event, ts_init)
+    } else {
         parse_instrument(&market, ts_init)
     }
 }
@@ -202,7 +209,7 @@ pub(crate) fn selected_ids(
     Ok(ids)
 }
 
-fn check_duplicate_outcome(
+pub(crate) fn check_duplicate_outcome(
     instruments: &HashMap<InstrumentId, BinaryOption>,
     instrument: &BinaryOption,
 ) -> Result<(), Error> {
@@ -210,6 +217,7 @@ fn check_duplicate_outcome(
         .info
         .as_ref()
         .and_then(|info| info.get(TOKEN_ID_KEY));
+
     if instruments.values().any(|existing| {
         existing.id != instrument.id
             && token.is_some()

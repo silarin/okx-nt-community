@@ -18,7 +18,10 @@ use std::ffi::c_char;
 use databento::dbn;
 use nautilus_core::UnixNanos;
 use nautilus_model::{
-    enums::{AggressorSide, AssetClass, BookAction, InstrumentClass, OptionKind, OrderSide},
+    enums::{
+        AggressorSide, AssetClass, BookAction, ExerciseStyle, InstrumentClass, OptionKind,
+        OrderSide, SettlementType,
+    },
     identifiers::{InstrumentId, Symbol},
     types::{
         Currency, Price, Quantity,
@@ -30,27 +33,27 @@ use ustr::Ustr;
 
 #[must_use]
 pub const fn parse_optional_bool(c: c_char) -> Option<bool> {
-    match c as u8 as char {
-        'Y' => Some(true),
-        'N' => Some(false),
+    match c.to_ne_bytes()[0] {
+        b'Y' => Some(true),
+        b'N' => Some(false),
         _ => None,
     }
 }
 
 #[must_use]
 pub const fn parse_order_side(c: c_char) -> Option<OrderSide> {
-    match c as u8 as char {
-        'A' => Some(OrderSide::Sell),
-        'B' => Some(OrderSide::Buy),
+    match c.to_ne_bytes()[0] {
+        b'A' => Some(OrderSide::Sell),
+        b'B' => Some(OrderSide::Buy),
         _ => None,
     }
 }
 
 #[must_use]
 pub const fn parse_aggressor_side(c: c_char) -> AggressorSide {
-    match c as u8 as char {
-        'A' => AggressorSide::Sell,
-        'B' => AggressorSide::Buy,
+    match c.to_ne_bytes()[0] {
+        b'A' => AggressorSide::Sell,
+        b'B' => AggressorSide::Buy,
         _ => AggressorSide::NoAggressor,
     }
 }
@@ -61,7 +64,7 @@ pub const fn parse_aggressor_side(c: c_char) -> AggressorSide {
 ///
 /// Returns an error if `c` is not a valid `BookAction` character.
 pub fn parse_book_action(c: c_char) -> anyhow::Result<BookAction> {
-    match c as u8 as char {
+    match char::from(c.to_ne_bytes()[0]) {
         'A' => Ok(BookAction::Add),
         'C' => Ok(BookAction::Delete),
         'M' => Ok(BookAction::Update),
@@ -80,7 +83,7 @@ pub fn parse_book_action(c: c_char) -> anyhow::Result<BookAction> {
 ///
 /// Returns an error if `c` is not a valid `OptionKind` character.
 pub fn parse_option_kind(c: c_char) -> anyhow::Result<OptionKind> {
-    match c as u8 as char {
+    match char::from(c.to_ne_bytes()[0]) {
         'C' => Ok(OptionKind::Call),
         'P' => Ok(OptionKind::Put),
         invalid => anyhow::bail!("Invalid `OptionKind`, was '{invalid}'"),
@@ -138,6 +141,32 @@ pub fn parse_cfi_iso10926(value: &str) -> (Option<AssetClass>, Option<Instrument
     }
 
     (asset_class, instrument_class)
+}
+
+// ISO 10962 call and put codes carry the exercise style third and the delivery method fifth
+pub(super) fn parse_cfi_option_terms(
+    value: &str,
+) -> (Option<ExerciseStyle>, Option<SettlementType>) {
+    let code = value.as_bytes();
+
+    if !matches!(code, [b'O', b'C' | b'P', ..]) {
+        return (None, None);
+    }
+
+    let exercise_style = match code.get(2) {
+        Some(b'A') => Some(ExerciseStyle::American),
+        Some(b'E') => Some(ExerciseStyle::European),
+        Some(b'B') => Some(ExerciseStyle::Bermudan),
+        _ => None,
+    };
+
+    let settlement_type = match code.get(4) {
+        Some(b'C') => Some(SettlementType::Cash),
+        Some(b'P') => Some(SettlementType::Physical),
+        _ => None,
+    };
+
+    (exercise_style, settlement_type)
 }
 
 pub(super) fn decode_underlying(underlying_str: &str, symbol: &Symbol) -> Ustr {
@@ -322,7 +351,8 @@ pub fn precision_from_raw(value: i64) -> u8 {
     if v == 0 {
         return 0;
     }
-    let mut trailing = 0u8;
+
+    let mut trailing = 0_u8;
     while trailing < 9 && v.is_multiple_of(10) {
         v /= 10;
         trailing += 1;
@@ -419,7 +449,7 @@ pub fn decode_multiplier(value: i64) -> anyhow::Result<Quantity> {
         v => {
             let mantissa = v as u64;
             let mut frac_part = mantissa % SCALE;
-            let mut precision = 9u8;
+            let mut precision = 9_u8;
             while precision > 0 && frac_part.is_multiple_of(10) {
                 frac_part /= 10;
                 precision -= 1;

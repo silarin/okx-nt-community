@@ -20,11 +20,15 @@
 
 mod account_bills;
 mod book_lifecycle;
+mod common;
+mod config;
 mod data_client;
 mod dst;
 mod exec_client;
+mod factories;
 mod http;
 mod node;
 mod python;
 mod query_fills;
+mod reconnect;
 mod websocket;

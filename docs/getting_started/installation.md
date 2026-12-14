@@ -4,7 +4,7 @@ Build **OKX NT Community from source** using the [source-build steps](#from-sour
 preserves the fork's maintained changes. Upstream wheels, releases, and containers are documented
 as reference options and do not contain fork-only changes.
 
-The following Python 3.13-3.14 platform matrix is inherited from upstream NautilusTrader. Treat it
+The following Python 3.13-3.15 platform matrix is inherited from upstream NautilusTrader. Treat it
 as a compatibility reference, not a claim that this fork has been validated on every platform:
 
 | Operating System | Supported Versions | CPU Architecture |
@@ -28,7 +28,7 @@ passes compatibility checks.
 The inherited upstream CI coverage uses these GitHub Actions runners:
 
 - `Linux (Ubuntu)` builds currently pin to `ubuntu-22.04` to keep glibc 2.35 compatibility even as `ubuntu-latest` moves ahead.
-- `macOS (ARM64)` builds run on `macos-latest`, so support tracks that runner image as it moves ahead.
+- `macOS (ARM64)` nightly wheels build on `macos-latest`, and stable wheels build on `depot-macos-26`.
 - `Windows (x86_64)` builds currently pin to `windows-2022` to keep the toolchain stable.
 
 On Linux, confirm your glibc version with `ldd --version` and ensure it reports 2.35 or newer before proceeding.
@@ -123,24 +123,7 @@ before installing pinned tools.
 The `--depth 1` flag fetches just the latest commit for a faster, lightweight clone.
 :::
 
-### 6. Install Cap'n Proto for HyperSync
-
-The [Cap'n Proto](https://capnproto.org) compiler remains available for HyperSync schema development.
-The pinned HyperSync dependencies ship generated Rust bindings, so normal builds do not regenerate
-their schemas. Use the repository script on Linux or macOS to install the pinned compiler version
-from `.nautilus-engineering/tools.toml`:
-
-```bash
-./scripts/install-capnp.sh
-```
-
-Verify: `capnp --version`
-
-:::note
-Cap'n Proto is a development dependency. It is not required when installing pre-built wheels.
-:::
-
-### 7. Set environment variables
+### 6. Set environment variables
 
 The uv project environment lives at `python/.venv`, beside `python/pyproject.toml`. Run direct uv
 project commands from `python/` or pass `--project python` from the repository root.
@@ -170,7 +153,7 @@ The `PYTHONHOME` variable is required when running `make cargo-test` with a `uv`
 Without it, tests that depend on PyO3 may fail to locate the Python runtime.
 :::
 
-### 8. Build Python from source
+### 7. Build Python from source
 
 This path builds the PyO3 package from the `python/` directory and installs it into `python/.venv`.
 Use this path from the OKX NT Community checkout to install the maintained fork changes.
@@ -227,10 +210,10 @@ controlling real capital.
 Run this command outside a NautilusTrader source checkout. The repository's
 `python/pyproject.toml` sets an `exclude-newer` uv policy for reproducible development, which can
 filter out newly published wheels. Inside a source checkout, use
-[Build Python from source](#8-build-python-from-source) instead.
+[Build Python from source](#7-build-python-from-source) instead.
 
-Current wheels target Python 3.13-3.14. Build from source when you need local Rust changes,
-a debug build, or a platform wheel that is not available.
+PyPI wheels target Python 3.13-3.15.
+Build from source when you need local Rust changes, a debug build, or a platform wheel that is not available.
 
 ### Stable 1.x wheels
 
@@ -283,8 +266,8 @@ Use `--extra-index-url` instead of `--index-url` if you want uv to fall back to 
 
 ### Development wheels
 
-The main package index publishes development wheels from both the `nightly` and `develop`
-branches, allowing users to test features and fixes ahead of stable releases.
+The main package index publishes development wheels for Python 3.13-3.15 from both the `nightly`
+and `develop` branches, allowing users to test features and fixes ahead of stable releases.
 
 This process also helps preserve compute resources and provides easy access to the exact binaries tested in CI pipelines,
 while adhering to [PEP-440](https://peps.python.org/pep-0440/) versioning standards:
@@ -410,8 +393,8 @@ Use a separate environment outside the checkout only when intentionally installi
 
 ### Wheel not found for your platform
 
-Check your Python version is 3.13-3.14 and your platform is listed at the top of this page. On
-Linux, `ldd --version` must report glibc 2.35 or newer. Otherwise
+Check your Python version is 3.13-3.15 for PyPI or development wheels,
+and your platform is listed at the top of this page. On Linux, `ldd --version` must report glibc 2.35 or newer. Otherwise
 [build from source](#from-source).
 
 ## Versioning and releases

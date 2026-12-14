@@ -15,9 +15,6 @@
 
 //! Data client with generation-owned requests, polling subscriptions, and bounded shutdown.
 
-mod book;
-mod history;
-mod parse;
 mod poll;
 
 use std::{collections::HashMap, future::Future, num::NonZeroUsize, sync::Arc, time::Duration};
@@ -33,7 +30,6 @@ use nautilus_common::{
 use nautilus_core::{
     Params,
     datetime::datetime_to_unix_nanos,
-    string::secret::SecretString,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
 use nautilus_live::task::{TaskGroup, TaskGroupGuard};
@@ -44,12 +40,16 @@ use nautilus_model::{
     instruments::{BinaryOption, InstrumentAny},
 };
 use parking_lot::Mutex;
+use serde::{Deserialize, de::IntoDeserializer};
 
 use crate::{
-    common::{consts::FINFEED, credential::resolve_api_key},
+    book,
+    common::consts::FINFEED,
     config::FinFeedDataClientConfig,
-    http::{client::FinFeedHttpClient, error::Error, query::PAGE_LIMIT_MAX},
+    history,
+    http::{client::FinFeedHttpClient, error::Error, models::MarketStatus, query::PAGE_LIMIT_MAX},
     instruments::{FinFeedInstrumentProvider, selected_ids},
+    parse,
 };
 
 const TASK_GRACE: Duration = Duration::from_secs(1);
@@ -90,24 +90,27 @@ const TASK_FORCE: Duration = Duration::from_secs(2);
 ///
 /// Historical series require a start and share the configured attempt budget.
 ///
-/// - Trades and quotes retrieve whole dates, then filter and order records by exposed timestamps.
-///   Saturated responses fail without inferred continuation. Completeness under provider
-///   processing-time selection remains unverified.
+/// - Trades and quotes follow whole-hour cursors, then filter and order records by exposed
+///   timestamps. File availability and timing can leave gaps.
 /// - Quotes use entry time for `ts_event` and receive time for `ts_init`.
-/// - Trades use their sole timestamp for both fields and infer no aggressor side.
-/// - Bars use complete external OHLCV periods contained in the requested window.
+/// - Trades use the exchange timestamp for `ts_event` and the provider processing timestamp for
+///   `ts_init`, falling back to the exchange timestamp. Trades infer no aggressor side.
+/// - Bars continue from validated period ends, including short nonempty pages, and emit only complete
+///   external OHLCV periods contained in the requested window.
 ///
 /// # Historical Books
 ///
-/// Historical L2 books retrieve UTC hours and replay returned records from a snapshot seed assumed
-/// to be complete. Source coverage and continuity remain assumptions.
+/// Historical L2 books follow whole-hour cursors and replay the returned records from a snapshot
+/// seed. Source coverage, bounded timestamp delay, and book-state continuity remain assumptions.
 ///
-/// - Numeric actions `0`, `1`, and `3` mean relative ADD, absolute SET, and replacement snapshot.
-/// - Missing receive clocks use exchange time.
+/// - Actions `0`, `1`, `2`, and `3` mean relative ADD, absolute SET, relative SUB, and replacement.
+/// - Source order and exchange timestamps are preserved. Each completed group's derived `ts_init`
+///   is the cumulative maximum of processing clocks when present and exchange clocks otherwise.
+///   Seed placement and window bounds use this ordering clock, not measured receipt time.
 /// - Series begin with a generated replacement at start. Point snapshots select an `end` timestamp
 ///   in request params.
-/// - Series reject emitted receive clocks outside the window or out of order.
-/// - Saturated responses, missing seeds, and unsupported actions fail.
+/// - Invalid cursors, exhausted allowance, missing seeds, and invalid or unsupported actions fail
+///   without partial delivery.
 ///
 /// # Validation and Failures
 ///
@@ -120,7 +123,6 @@ pub struct FinFeedDataClient {
     clock: &'static AtomicTime,
     client_id: ClientId,
     config: FinFeedDataClientConfig,
-    api_key: SecretString,
     http: Arc<FinFeedHttpClient>,
     provider: Arc<tokio::sync::Mutex<FinFeedInstrumentProvider>>,
     session_tasks: TaskGroup,
@@ -162,10 +164,9 @@ impl FinFeedDataClient {
             "invalid FinFeed polling controls: poll_limit must be in [1, {PAGE_LIMIT_MAX}], was {}",
             config.poll_limit
         );
-        let api_key = resolve_api_key(config.api_key.clone())?;
 
         let http = Arc::new(FinFeedHttpClient::new(
-            Some(api_key.clone()),
+            config.api_key.clone(),
             config.http.clone(),
         )?);
         let provider = FinFeedInstrumentProvider::new(Arc::clone(&http));
@@ -173,7 +174,6 @@ impl FinFeedDataClient {
             clock: get_atomic_clock_realtime(),
             client_id,
             config,
-            api_key,
             http,
             provider: Arc::new(tokio::sync::Mutex::new(provider)),
             session_tasks: TaskGroup::new(),
@@ -235,10 +235,7 @@ impl DataClient for FinFeedDataClient {
             self.begin_shutdown();
             self.finish_shutdown().await?;
 
-            self.http = Arc::new(FinFeedHttpClient::new(
-                Some(self.api_key.clone()),
-                self.config.http.clone(),
-            )?);
+            self.http = Arc::new(self.http.new_generation(self.config.http.clone())?);
             self.session_tasks.start_generation()?;
             self.command_tasks.start_generation()?;
         }
@@ -276,8 +273,19 @@ impl DataClient for FinFeedDataClient {
         .await
         .context("FinFeed bootstrap timed out")?;
 
-        if let Err(Error::Http { status, .. }) = &loaded {
-            log::error!("FinFeed bootstrap failed with HTTP status {status}");
+        match &loaded {
+            Err(Error::Http { status, .. }) => {
+                log::error!("FinFeed bootstrap failed with HTTP status {status}");
+            }
+            Err(
+                e @ (Error::Definition { .. }
+                | Error::Unavailable(_)
+                | Error::Validation(_)
+                | Error::KalshiMetadata),
+            ) => {
+                log::error!("FinFeed bootstrap failed: {}", e.to_string().escape_debug());
+            }
+            _ => {}
         }
 
         let loaded = loaded?;
@@ -892,7 +900,12 @@ fn terminal(instrument: &BinaryOption) -> bool {
         .info
         .as_ref()
         .and_then(|info| info.get_str("status"))
-        .is_some_and(|status| matches!(status, "Closed" | "Resolved"))
+        .and_then(|status| {
+            let decoded: Result<MarketStatus, serde::de::value::Error> =
+                MarketStatus::deserialize(status.into_deserializer());
+            decoded.ok()
+        })
+        .is_some_and(|status| matches!(status, MarketStatus::Closed | MarketStatus::Resolved))
 }
 
 fn publish(
@@ -954,7 +967,7 @@ fn book_params(params: Option<&Params>) -> anyhow::Result<()> {
         && params.contains_key("book_type")
     {
         anyhow::ensure!(
-            params.get_str("book_type") == Some("L2_MBP"),
+            params.get_str("book_type") == Some(BookType::L2_MBP.as_ref()),
             "FinFeed books require L2_MBP"
         );
     }
@@ -973,6 +986,61 @@ mod tests {
         http::{models::Market, parse::parse_instrument},
         instruments::FinFeedInstrumentSelection,
     };
+
+    #[rstest]
+    #[case(Some(serde_json::json!("Closed")), true)]
+    #[case(Some(serde_json::json!("Resolved")), true)]
+    #[case(Some(serde_json::json!("Open")), false)]
+    #[case(Some(serde_json::json!("Suspended")), false)]
+    #[case(Some(serde_json::json!("Unknown")), false)]
+    #[case(Some(serde_json::json!("FutureStatus")), false)]
+    #[case(Some(serde_json::json!("closed")), false)]
+    #[case(Some(serde_json::json!({"Closed": null})), false)]
+    #[case(Some(serde_json::json!(7)), false)]
+    #[case(Some(serde_json::Value::Null), false)]
+    #[case(None, false)]
+    fn terminal_status_requires_a_recognized_string(
+        #[case] status: Option<serde_json::Value>,
+        #[case] expected: bool,
+    ) {
+        let market =
+            serde_json::from_str(include_str!("../test_data/polymarket-market.json")).unwrap();
+        let mut instrument = parse_instrument(&market, UnixNanos::default()).unwrap();
+        let mut info = serde_json::json!({});
+        if let Some(status) = status {
+            info["status"] = status;
+        }
+
+        instrument.info = Some(serde_json::from_value(info).unwrap());
+
+        assert_eq!(terminal(&instrument), expected);
+    }
+
+    #[rstest]
+    #[case(serde_json::json!({}), true)]
+    #[case(serde_json::json!({"book_type": "L2_MBP"}), true)]
+    #[case(serde_json::json!({"book_type": "l2_mbp"}), false)]
+    #[case(serde_json::json!({"book_type": "L1_MBP"}), false)]
+    #[case(serde_json::json!({"book_type": "L3_MBO"}), false)]
+    #[case(serde_json::json!({"book_type": 2}), false)]
+    #[case(serde_json::json!({"book_type": null}), false)]
+    fn book_type_params_preserve_exact_wire_validation(
+        #[case] value: serde_json::Value,
+        #[case] valid: bool,
+    ) {
+        let params: Params = serde_json::from_value(value).unwrap();
+
+        let expected = if valid {
+            Ok(())
+        } else {
+            Err("FinFeed books require L2_MBP".to_owned())
+        };
+
+        assert_eq!(
+            book_params(Some(&params)).map_err(|e| e.to_string()),
+            expected
+        );
+    }
 
     #[rstest]
     #[case("instrument")]
@@ -1245,7 +1313,7 @@ mod tests {
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
 
         let config = FinFeedDataClientConfig {
-            api_key: Some(SecretString::from("test-api-key")),
+            api_key: Some("test-api-key".into()),
             instruments: vec![FinFeedInstrumentSelection {
                 exchange_id: "POLYMARKET".into(),
                 market_ids: vec!["first_NO".into(), "last_NO".into()],
@@ -1277,7 +1345,7 @@ mod tests {
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
         let config = FinFeedDataClientConfig {
-            api_key: Some(SecretString::from("test-api-key")),
+            api_key: Some("test-api-key".into()),
             instruments: vec![FinFeedInstrumentSelection {
                 exchange_id: "POLYMARKET".into(),
                 market_ids: vec!["contract_NO".into()],

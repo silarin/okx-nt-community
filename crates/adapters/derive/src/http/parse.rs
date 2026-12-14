@@ -47,7 +47,7 @@ use crate::{
 /// Builds an [`OrderStatusReport`] from a Derive order record.
 ///
 /// `client_order_id` is sourced from the `label` field on the order when the
-/// label is a valid Nautilus identifier; callers that need a specific client_order_id should
+/// label is a valid Nautilus identifier; callers that need a specific `client_order_id` should
 /// override via `with_client_order_id` after this call.
 /// Trailing zero padding is removed without changing the value.
 ///
@@ -145,11 +145,9 @@ pub(crate) fn parse_derive_order_to_report_with_precision(
     let trigger_reject_message = order
         .trigger_reject_message
         .as_deref()
-        .filter(|message| !message.is_empty())
-        .map(str::to_string);
-    let cancel_reason = trigger_reject_message
-        .clone()
-        .unwrap_or_else(|| order.cancel_reason.to_string());
+        .filter(|message| !message.is_empty());
+    let cancel_reason =
+        trigger_reject_message.map_or_else(|| order.cancel_reason.to_string(), str::to_owned);
     if order.order_status == DeriveOrderStatus::Cancelled
         || (order.order_status == DeriveOrderStatus::Rejected
             && (trigger_reject_message.is_some()
@@ -270,7 +268,6 @@ pub(crate) fn parse_derive_trade_to_fill_report_with_precision(
     );
     let last_px = price_from_decimal(trade.trade_price, price_precision, "trade_price")?;
     let commission = commission_from_decimal(trade.trade_fee, fee_currency)?;
-
     let liquidity_side = match trade.liquidity_role {
         DeriveLiquidityRole::Maker => LiquiditySide::Maker,
         DeriveLiquidityRole::Taker => LiquiditySide::Taker,
@@ -324,7 +321,6 @@ pub(crate) fn parse_derive_position_to_report_with_precision(
 ) -> anyhow::Result<PositionStatusReport> {
     let instrument_id = format_instrument_id(position.instrument_name)?;
     let signed_amount = position.amount;
-
     let side = if signed_amount > Decimal::ZERO {
         PositionSide::Long
     } else if signed_amount < Decimal::ZERO {
@@ -352,8 +348,11 @@ pub(crate) fn parse_derive_position_to_report_with_precision(
         Some(position.average_price),
     );
 
-    // Perpetual averages include opening fees, which Nautilus books as fill commissions
-    if position.instrument_type == DeriveInstrumentType::Perp {
+    // Perpetual and option averages include opening fees, which Nautilus books as fill commissions
+    if matches!(
+        position.instrument_type,
+        DeriveInstrumentType::Perp | DeriveInstrumentType::Option
+    ) {
         Ok(report.with_avg_px_open_reconciliation(AvgPxReconciliation::OpeningOnly))
     } else {
         Ok(report)
@@ -1368,7 +1367,7 @@ mod tests {
 
     #[rstest]
     #[case::perp(DeriveInstrumentType::Perp, AvgPxReconciliation::OpeningOnly)]
-    #[case::option(DeriveInstrumentType::Option, AvgPxReconciliation::Match)]
+    #[case::option(DeriveInstrumentType::Option, AvgPxReconciliation::OpeningOnly)]
     #[case::spot(DeriveInstrumentType::Erc20, AvgPxReconciliation::Match)]
     fn test_parse_position_report_uses_instrument_precision(
         #[case] instrument_type: DeriveInstrumentType,

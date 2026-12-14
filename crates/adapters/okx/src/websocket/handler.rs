@@ -33,7 +33,10 @@ use std::{
 };
 
 use ahash::AHashSet;
-use nautilus_common::{live::dst::time, logging::execution_timing::ExecutionTiming};
+use dashmap::{DashMap, mapref::entry::Entry};
+use nautilus_common::{
+    cache::fifo::FifoCacheMap, live::dst::time, logging::execution_timing::ExecutionTiming,
+};
 use nautilus_core::{AtomicTime, string::secret::REDACTED};
 pub use nautilus_live::book::snapshot::SnapshotGate;
 use nautilus_model::identifiers::ClientOrderId;
@@ -53,9 +56,9 @@ use super::{
     error::OKXWsError,
     messages::{
         OKXOrderMsg, OKXSubscription, OKXSubscriptionArg, OKXWebSocketArg, OKXWebSocketError,
-        OKXWsFrame, OKXWsMessage,
+        OKXWsFrame, OKXWsInbound, OKXWsMessage,
     },
-    subscription::{topic_from_subscription_arg, topic_from_websocket_arg},
+    subscription::{is_topic_subscribed, topic_from_subscription_arg, topic_from_websocket_arg},
     timing::TimingEnvelope,
 };
 use crate::{
@@ -67,6 +70,9 @@ use crate::{
     },
     websocket::client::OKX_RATE_LIMIT_KEY_SUBSCRIPTION,
 };
+
+const SUBSCRIBE_ERROR_PREFIX: &str = "Subscribe failed, wrong URL or channel:";
+const UNSUBSCRIBE_ERROR_PREFIX: &str = "Unsubscribe failed, wrong URL or channel:";
 
 /// Commands sent from the outer client to the inner message handler.
 pub enum HandlerCommand {
@@ -168,16 +174,18 @@ pub(super) struct OKXWsFeedHandler {
     inner: Option<Arc<WebSocketClient>>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     raw_rx: tokio::sync::mpsc::UnboundedReceiver<TimingEnvelope<(u64, Message)>>,
-    out_tx: tokio::sync::mpsc::UnboundedSender<TimingEnvelope<OKXWsMessage>>,
+    out_tx: tokio::sync::mpsc::UnboundedSender<TimingEnvelope<OKXWsInbound<OKXWsMessage>>>,
     auth_tracker: AuthTracker,
     requires_auth: bool,
     subscriptions_state: SubscriptionState,
+    subscriptions: Arc<DashMap<String, OKXSubscriptionArg>>,
     retry_manager: RetryManager<OKXWsError>,
     pending_messages: VecDeque<OKXWsMessage>,
     pending_sends: VecDeque<PendingSend>,
     connection_epoch: u64,
     failed_subscriptions: AHashSet<String>,
     order_subscription_waiters: VecDeque<OrderSubscriptionWaiter>,
+    sent_requests: FifoCacheMap<String, SentRequest, PENDING_SENDS_CAPACITY>,
 }
 
 impl OKXWsFeedHandler {
@@ -190,10 +198,11 @@ impl OKXWsFeedHandler {
         signal: Arc<AtomicBool>,
         cmd_rx: tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
         raw_rx: tokio::sync::mpsc::UnboundedReceiver<TimingEnvelope<(u64, Message)>>,
-        out_tx: tokio::sync::mpsc::UnboundedSender<TimingEnvelope<OKXWsMessage>>,
+        out_tx: tokio::sync::mpsc::UnboundedSender<TimingEnvelope<OKXWsInbound<OKXWsMessage>>>,
         auth_tracker: AuthTracker,
         requires_auth: bool,
         subscriptions_state: SubscriptionState,
+        subscriptions: Arc<DashMap<String, OKXSubscriptionArg>>,
         clock: &'static AtomicTime,
     ) -> Self {
         Self {
@@ -208,12 +217,14 @@ impl OKXWsFeedHandler {
             auth_tracker,
             requires_auth,
             subscriptions_state,
+            subscriptions,
             retry_manager: create_websocket_retry_manager(),
             pending_messages: VecDeque::new(),
             pending_sends: VecDeque::new(),
             connection_epoch: 0,
             failed_subscriptions: AHashSet::new(),
             order_subscription_waiters: VecDeque::new(),
+            sent_requests: FifoCacheMap::new(),
         }
     }
 
@@ -221,7 +232,8 @@ impl OKXWsFeedHandler {
         self.signal.load(Ordering::Acquire)
     }
 
-    pub(super) fn send(&self, msg: OKXWsMessage) -> Result<(), ()> {
+    pub(super) fn send(&self, msg: impl Into<OKXWsInbound<OKXWsMessage>>) -> Result<(), ()> {
+        let msg = msg.into();
         let timing = ExecutionTiming::capture();
         if let Some(stamp) = timing {
             stamp.record(
@@ -230,10 +242,19 @@ impl OKXWsFeedHandler {
                 self.message_epoch,
             );
         }
-        super::timing::record_message("ws_parsed", &msg, self.message_timing, self.message_epoch);
+
+        if let OKXWsInbound::Standard(message) = &msg {
+            super::timing::record_message(
+                "ws_parsed",
+                message,
+                self.message_timing,
+                self.message_epoch,
+            );
+        }
         self.out_tx
             .send(TimingEnvelope {
                 message: msg,
+                received_at: self.clock.get_time_ns(),
                 timing,
                 epoch: self.message_epoch,
             })
@@ -298,12 +319,15 @@ impl OKXWsFeedHandler {
         }
     }
 
-    pub(super) async fn next(&mut self) -> Option<OKXWsMessage> {
+    pub(super) async fn next_inbound(
+        &mut self,
+        market_data: bool,
+    ) -> Option<OKXWsInbound<OKXWsMessage>> {
         self.message_timing = None;
         self.message_epoch = None;
 
         if let Some(message) = self.pending_messages.pop_front() {
-            return Some(message);
+            return Some(message.into());
         }
 
         let mut poll_raw_next = false;
@@ -339,6 +363,7 @@ impl OKXWsFeedHandler {
                         HandlerCommand::Disconnect => {
                             log::debug!("Handler disconnecting WebSocket client");
                             self.inner = None;
+                            self.sent_requests.clear();
                             return None;
                         }
                         HandlerCommand::Subscribe { args } => {
@@ -432,20 +457,21 @@ impl OKXWsFeedHandler {
                 }
 
                 msg = self.raw_rx.recv() => {
-                    let (epoch, event) = match msg {
-                        Some(envelope) => {
-                            self.message_timing = envelope.timing;
-                            self.message_epoch = envelope.epoch;
-                            let (epoch, msg) = envelope.received("ws_handler_dequeued");
-                            super::timing::record_gateway_timing(&msg, self.message_timing, epoch);
-                            match Self::parse_raw_message(msg) {
-                                Some(event) => (epoch, event),
-                                None => continue,
-                            }
-                        },
-                        None => {
-                            log::debug!("WebSocket stream closed");
-                            return None;
+                    let envelope = msg?;
+                    let received_at = envelope.received_at;
+                    self.message_timing = envelope.timing;
+                    self.message_epoch = envelope.epoch;
+                    let (epoch, msg) = envelope.received("ws_handler_dequeued");
+                    super::timing::record_gateway_timing(&msg, self.message_timing, epoch);
+                    let event = match Self::parse_raw_frame(msg, market_data) {
+                        Some(event) => event,
+                        None => continue,
+                    };
+
+                    let event = match event {
+                        OKXWsInbound::Standard(event) | OKXWsInbound::Timestamped { message: event, .. } => event,
+                        OKXWsInbound::MarketData { inst_id, data } => {
+                            return Some(OKXWsInbound::MarketData { inst_id, data });
                         }
                     };
 
@@ -460,7 +486,7 @@ impl OKXWsFeedHandler {
                         } => {
                             if code == OKX_SUCCESS_CODE {
                                 self.auth_tracker.succeed();
-                                return Some(OKXWsMessage::Authenticated);
+                                return Some(OKXWsMessage::Authenticated.into());
                             }
 
                             self.auth_tracker.fail(msg.clone());
@@ -474,28 +500,49 @@ impl OKXWsFeedHandler {
                             self.pending_messages.push_back(OKXWsMessage::Error(error));
                         }
                         OKXWsFrame::BookData { arg, action, data } => {
-                            return Some(OKXWsMessage::BookData { arg, action, data });
+                            return Some(OKXWsMessage::BookData { arg, action, data }.into());
                         }
                         OKXWsFrame::RpiBookData { arg, action, data } => {
-                            return Some(OKXWsMessage::RpiBookData { arg, action, data });
+                            return Some(OKXWsMessage::RpiBookData { arg, action, data }.into());
                         }
                         OKXWsFrame::OrderResponse {
                             id, op, code, msg, data,
                         } => {
+                            let client_order_ids = id
+                                .as_ref()
+                                .and_then(|id| {
+                                    let request = self.sent_requests.get(id)?;
+
+                                    if request.op != op {
+                                        return None;
+                                    }
+
+                                    self.sent_requests.remove(id)
+                                })
+                                .filter(|request| request.sent_at.elapsed() < ORDER_RESPONSE_TTL)
+                                .map_or_else(Vec::new, |request| request.client_order_ids);
+
                             return Some(OKXWsMessage::OrderResponse {
-                                id, op, code, msg, data,
-                            });
+                                id, op, code, msg, data, client_order_ids,
+                            }.into());
                         }
                         OKXWsFrame::Data { arg, data, account_update } => {
                             if arg.channel == OKXWsChannel::Account {
-                                return Some(OKXWsMessage::Account { data, update: account_update });
+                                return Some(OKXWsMessage::Account { data, update: account_update }.into());
                             }
 
                             if let Some(output) = self.route_data_message(arg, data) {
-                                return Some(output);
+                                return Some(match output {
+                                    OKXWsMessage::Instruments(_) => OKXWsInbound::Timestamped {
+                                        message: output,
+                                        received_at,
+                                    },
+                                    _ => output.into(),
+                                });
                             }
                         }
                         OKXWsFrame::Error { arg, code, msg } => {
+                            self.handle_login_error(&code, &msg);
                             let arg = arg.or_else(|| subscription_arg_from_error_message(&msg));
                             if let Some(arg) = arg
                                 && self.is_current_subscription_epoch(epoch)
@@ -506,7 +553,7 @@ impl OKXWsFeedHandler {
                                     inst_id: arg.inst_id,
                                     code,
                                     msg,
-                                });
+                                }.into());
                             }
 
                             let error = OKXWebSocketError {
@@ -515,7 +562,7 @@ impl OKXWsFeedHandler {
                                 conn_id: None,
                                 timestamp: self.clock.get_time_ns().as_u64(),
                             };
-                            return Some(OKXWsMessage::Error(error));
+                            return Some(OKXWsMessage::Error(error).into());
                         }
                         OKXWsFrame::Reconnected => {
                             if epoch <= self.connection_epoch
@@ -525,7 +572,7 @@ impl OKXWsFeedHandler {
                             self.subscriptions_state.reset_after_reconnect();
                             self.failed_subscriptions.clear();
                             self.connection_epoch = epoch;
-                            return Some(OKXWsMessage::Reconnected);
+                            return Some(OKXWsMessage::Reconnected.into());
                         }
                         OKXWsFrame::Subscription {
                             event, arg, code, msg,
@@ -543,7 +590,7 @@ impl OKXWsFeedHandler {
                                     inst_id: arg.inst_id,
                                     code: code.unwrap_or_default(),
                                     msg: msg.unwrap_or_default(),
-                                });
+                                }.into());
                             }
                         }
                         OKXWsFrame::ChannelConnCount { .. } => {}
@@ -618,6 +665,25 @@ impl OKXWsFeedHandler {
         }
 
         let pending = self.pending_sends.pop_front().expect("pending send exists");
+
+        if (result.is_ok()
+            || matches!(
+                result,
+                Err(SendError::WriteTimeout | SendError::BrokenPipe(_))
+            ))
+            && let (Some(request_id), Some(op)) = (&pending.request_id, &pending.op)
+        {
+            // A buffered reply can still arrive after a reconnect or an uncertain write
+            self.sent_requests.insert(
+                request_id.clone(),
+                SentRequest {
+                    op: op.clone(),
+                    client_order_ids: pending.client_order_ids.clone(),
+                    sent_at: time::Instant::now(),
+                },
+            );
+        }
+
         if let Err(e) = result {
             self.fail_send(pending, OKXWsError::TransportSend(e));
         }
@@ -758,7 +824,13 @@ impl OKXWsFeedHandler {
             }
             OKXSubscriptionEvent::Unsubscribe => {
                 if success {
+                    let entry = self.subscriptions.entry(topic.clone());
                     self.subscriptions_state.confirm_unsubscribe(&topic);
+                    if !is_topic_subscribed(&self.subscriptions_state, &topic)
+                        && let Entry::Occupied(entry) = entry
+                    {
+                        entry.remove();
+                    }
                 } else {
                     log::warn!(
                         "Unsubscription failed - restoring subscription: \
@@ -773,8 +845,44 @@ impl OKXWsFeedHandler {
         }
     }
 
+    fn handle_login_error(&self, code: &str, msg: &str) {
+        if self.requires_auth
+            && !self.auth_tracker.is_authenticated()
+            && matches!(
+                code,
+                "60004"
+                    | "60005"
+                    | "60006"
+                    | "60007"
+                    | "60009"
+                    | "60023"
+                    | "60024"
+                    | "60026"
+                    | "60031"
+                    | "60032"
+                    | "63999"
+            )
+        {
+            self.auth_tracker
+                .fail(format!("OKX authentication error {code}: {msg}"));
+        }
+    }
+
     fn handle_subscription_error(&mut self, arg: &OKXWebSocketArg, code: &str, msg: &str) -> bool {
         let topic = topic_from_websocket_arg(arg);
+
+        let event = if msg.starts_with(SUBSCRIBE_ERROR_PREFIX) {
+            Some(OKXSubscriptionEvent::Subscribe)
+        } else if msg.starts_with(UNSUBSCRIBE_ERROR_PREFIX) {
+            Some(OKXSubscriptionEvent::Unsubscribe)
+        } else {
+            None
+        };
+
+        if let Some(event) = event {
+            return self.handle_subscription_ack(&event, arg, Some(code), Some(msg));
+        }
+
         let event = if self
             .subscriptions_state
             .pending_unsubscribe_topics()
@@ -871,12 +979,11 @@ impl OKXWsFeedHandler {
         self.send_with_retry(json_txt, Some(OKX_RATE_LIMIT_KEY_SUBSCRIPTION.as_slice()))
             .await
             .map_err(|e| anyhow::anyhow!("Failed to send unsubscription after retries: {e}"))?;
+
         Ok(())
     }
 
-    pub(crate) fn parse_raw_message(
-        msg: tokio_tungstenite::tungstenite::Message,
-    ) -> Option<OKXWsFrame> {
+    fn parse_raw_frame(msg: Message, market_data: bool) -> Option<OKXWsInbound<OKXWsFrame>> {
         match msg {
             tokio_tungstenite::tungstenite::Message::Text(text) => {
                 if text == TEXT_PONG {
@@ -886,17 +993,17 @@ impl OKXWsFeedHandler {
 
                 if text == TEXT_PING {
                     log::trace!("Received ping from OKX (text)");
-                    return Some(OKXWsFrame::Ping);
+                    return Some(OKXWsFrame::Ping.into());
                 }
 
                 if text == RECONNECTED {
                     log::debug!("Received WebSocket reconnection signal");
-                    return Some(OKXWsFrame::Reconnected);
+                    return Some(OKXWsFrame::Reconnected.into());
                 }
                 log::trace!("Received WebSocket message: {text}");
 
-                match serde_json::from_str(&text) {
-                    Ok(ws_event) => match &ws_event {
+                match OKXWsInbound::decode(&text, market_data) {
+                    Ok(OKXWsInbound::Standard(ws_event) | OKXWsInbound::Timestamped { message: ws_event, .. }) => (match &ws_event {
                         OKXWsFrame::Error { arg, code, msg } => {
                             let level = error_frame_level(arg.as_ref(), code, msg);
                             log::log!(level, "WebSocket error: {code} - {msg}");
@@ -916,6 +1023,7 @@ impl OKXWsFeedHandler {
                                      event={event}, code={code}, error={msg}"
                                 );
                             }
+
                             Some(ws_event)
                         }
                         OKXWsFrame::Subscription {
@@ -970,26 +1078,28 @@ impl OKXWsFeedHandler {
                                     log::debug!("Order success details: {success_msg}");
                                 }
                             }
+
                             Some(ws_event)
                         }
                         OKXWsFrame::Reconnected => {
                             log::warn!("Unexpected Reconnected event from deserialization");
                             None
                         }
-                    },
+                    }).map(OKXWsInbound::Standard),
+                    Ok(frame) => Some(frame),
                     Err(e) => {
                         log::error!("Failed to parse message: {e}: {text}");
                         Some(OKXWsFrame::Error {
                             arg: None,
                             code: String::new(),
                             msg: "Malformed WebSocket message".to_string(),
-                        })
+                        }.into())
                     }
                 }
             }
             Message::Ping(_payload) => {
                 log::trace!("Received binary ping frame from OKX");
-                Some(OKXWsFrame::Ping)
+                Some(OKXWsFrame::Ping.into())
             }
             Message::Pong(payload) => {
                 log::trace!("Received pong frame from OKX ({} bytes)", payload.len());
@@ -1027,10 +1137,15 @@ fn error_frame_level(arg: Option<&OKXWebSocketArg>, code: &str, msg: &str) -> lo
 }
 
 fn subscription_arg_from_error_message(msg: &str) -> Option<OKXWebSocketArg> {
-    let descriptor = msg
-        .strip_prefix("Wrong URL or channel:")?
-        .split_whitespace()
-        .next()?;
+    let descriptor = [
+        "Wrong URL or channel:",
+        SUBSCRIBE_ERROR_PREFIX,
+        UNSUBSCRIBE_ERROR_PREFIX,
+    ]
+    .into_iter()
+    .find_map(|prefix| msg.strip_prefix(prefix))?
+    .split_whitespace()
+    .next()?;
     let mut fields = descriptor.split(',');
     let channel = fields.next()?;
     let mut arg = Map::new();
@@ -1121,6 +1236,13 @@ fn parse_array_items<T: serde::de::DeserializeOwned>(
 }
 
 const PENDING_SENDS_CAPACITY: usize = 1_024;
+const ORDER_RESPONSE_TTL: time::Duration = time::Duration::from_secs(60);
+
+struct SentRequest {
+    op: OKXWsOperation,
+    client_order_ids: Vec<ClientOrderId>,
+    sent_at: time::Instant,
+}
 
 struct PendingSend {
     payload: String,
@@ -1218,15 +1340,23 @@ mod tests {
         time::Duration,
     };
 
+    use ahash::AHashMap;
     use futures_util::{SinkExt, StreamExt};
+    use nautilus_common::messages::ExecutionEvent;
     use nautilus_core::{collections::AtomicMap, time::get_atomic_clock_realtime};
-    use nautilus_model::identifiers::InstrumentId;
+    use nautilus_live::{ExecutionEventEmitter, execution::context::OrderIdentity};
+    use nautilus_model::{
+        enums::{AccountType, OrderSide, OrderType},
+        events::OrderEventAny,
+        identifiers::{AccountId, InstrumentId, StrategyId, TraderId},
+    };
     use nautilus_network::{
         mode::{ConnectionMode, ReconnectRequestOutcome},
         ratelimiter::{RateLimiter, quota::Quota},
         websocket::{AuthTracker, SubscriptionState, TransportBackend, WebSocketConfig},
     };
     use rstest::rstest;
+    use rust_decimal::Decimal;
     use serde_json::json;
 
     use super::{super::timing::channel_timing_message_handler, *};
@@ -1234,10 +1364,32 @@ mod tests {
         book::{BookChannelScope, BookSequenceOutcome, sync::BookSyncTracker},
         common::{
             consts::OKX_WS_TOPIC_DELIMITER,
-            enums::{OKXBookAction, OKXBookChannel, OKXRpiPermission},
+            enums::{
+                OKXAdvanceOrderType, OKXAlgoOrderStatus, OKXBookAction, OKXBookChannel,
+                OKXChaseType, OKXRpiPermission,
+            },
+            models::OKXChaseParams,
             testing::load_test_json,
         },
+        websocket::{
+            client::PendingOrderInfo,
+            dispatch::{WsDispatchState, dispatch_ws_message},
+            messages::OKXAlgoOrderMsg,
+            parse::{FeeCache, FilledQtyCache},
+        },
     };
+
+    impl OKXWsFeedHandler {
+        pub(crate) async fn next(&mut self) -> Option<OKXWsMessage> {
+            self.next_inbound(false)
+                .await
+                .and_then(OKXWsInbound::into_standard)
+        }
+
+        pub(crate) fn parse_raw_message(msg: Message) -> Option<OKXWsFrame> {
+            Self::parse_raw_frame(msg, false).and_then(OKXWsInbound::into_standard)
+        }
+    }
 
     fn create_handler() -> OKXWsFeedHandler {
         let signal = Arc::new(AtomicBool::new(false));
@@ -1253,6 +1405,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         )
     }
@@ -1314,6 +1467,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
         let client_order_id = ClientOrderId::from("O-disconnected");
@@ -1329,7 +1483,7 @@ mod tests {
 
         let message = tokio::time::timeout(Duration::from_secs(1), async {
             tokio::select! {
-                message = out_rx.recv() => message.map(|envelope| envelope.message),
+                message = out_rx.recv() => message.and_then(|envelope| envelope.message.into_standard()),
                 message = handler.next() => panic!("Unexpected handler return: {message:?}"),
             }
         })
@@ -1366,6 +1520,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
 
@@ -1416,10 +1571,22 @@ mod tests {
             }
 
             [
-                out_rx.recv().await.map(|envelope| envelope.message),
-                out_rx.recv().await.map(|envelope| envelope.message),
-                out_rx.recv().await.map(|envelope| envelope.message),
-                out_rx.recv().await.map(|envelope| envelope.message),
+                out_rx
+                    .recv()
+                    .await
+                    .and_then(|envelope| envelope.message.into_standard()),
+                out_rx
+                    .recv()
+                    .await
+                    .and_then(|envelope| envelope.message.into_standard()),
+                out_rx
+                    .recv()
+                    .await
+                    .and_then(|envelope| envelope.message.into_standard()),
+                out_rx
+                    .recv()
+                    .await
+                    .and_then(|envelope| envelope.message.into_standard()),
             ]
         })
         .await
@@ -1453,6 +1620,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
 
@@ -1517,6 +1685,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
         handler.inner = Some(Arc::new(client));
@@ -1622,6 +1791,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
         handler.inner = Some(Arc::new(client));
@@ -1685,6 +1855,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
         handler.inner = Some(Arc::new(client));
@@ -1806,6 +1977,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
         handler.inner = Some(Arc::new(client));
@@ -2026,11 +2198,149 @@ mod tests {
     }
 
     #[rstest]
-    fn test_subscription_arg_from_error_message_matches_mainnet_shape() {
-        let msg = "Wrong URL or channel:books,instId:BTC-USDT-SWAP doesn't exist. Please use the \
-                   correct URL, channel and parameters referring to API document.";
+    fn stale_unsubscribe_ack_keeps_resubscribed_arguments() {
+        let mut handler = create_handler();
 
-        let arg = subscription_arg_from_error_message(msg).unwrap();
+        let arg = OKXSubscriptionArg {
+            channel: OKXWsChannel::Trades,
+            inst_type: None,
+            inst_family: None,
+            inst_id: Some(Ustr::from("BTC-USDT")),
+        };
+
+        let topic = topic_from_subscription_arg(&arg);
+        handler.subscriptions.insert(topic.clone(), arg);
+        handler.subscriptions_state.mark_subscribe(&topic);
+        handler.subscriptions_state.confirm_subscribe(&topic);
+        handler.subscriptions_state.mark_unsubscribe(&topic);
+        handler.subscriptions_state.mark_subscribe(&topic);
+
+        let acknowledgment = OKXWebSocketArg {
+            channel: OKXWsChannel::Trades,
+            inst_type: None,
+            inst_family: None,
+            inst_id: Some(Ustr::from("BTC-USDT")),
+            bar: None,
+        };
+
+        let rejected = handler.handle_subscription_ack(
+            &OKXSubscriptionEvent::Unsubscribe,
+            &acknowledgment,
+            Some("0"),
+            None,
+        );
+        let retained = handler
+            .subscriptions
+            .get(&topic)
+            .expect("resubscribed arguments");
+
+        assert!(!rejected);
+        assert_eq!(handler.subscriptions_state.all_topics(), vec![topic]);
+        assert_eq!(retained.channel, OKXWsChannel::Trades);
+        assert_eq!(retained.inst_id, Some(Ustr::from("BTC-USDT")));
+        assert_eq!(retained.inst_type, None);
+        assert_eq!(retained.inst_family, None);
+    }
+
+    #[rstest]
+    fn delayed_subscribe_error_does_not_restore_canceled_subscription() {
+        let mut handler = create_handler();
+
+        let arg = OKXWebSocketArg {
+            channel: OKXWsChannel::Trades,
+            inst_type: None,
+            inst_family: None,
+            inst_id: Some(Ustr::from("BTC-USDT")),
+            bar: None,
+        };
+
+        let topic = topic_from_websocket_arg(&arg);
+        handler.subscriptions.insert(
+            topic.clone(),
+            OKXSubscriptionArg {
+                channel: arg.channel.clone(),
+                inst_type: None,
+                inst_family: None,
+                inst_id: arg.inst_id,
+            },
+        );
+
+        handler.subscriptions_state.mark_subscribe(&topic);
+        handler.subscriptions_state.mark_unsubscribe(&topic);
+
+        let subscribe_failed = handler.handle_subscription_error(
+            &arg,
+            "60018",
+            "Subscribe failed, wrong URL or channel:trades,instId:BTC-USDT doesn't exist.",
+        );
+        let pending = handler.subscriptions_state.pending_unsubscribe_topics();
+        let active = handler.subscriptions_state.all_topics();
+        handler.handle_subscription_ack(&OKXSubscriptionEvent::Unsubscribe, &arg, Some("0"), None);
+
+        assert!(subscribe_failed);
+        assert_eq!(pending, vec![topic.clone()]);
+        assert_eq!(active, Vec::<String>::new());
+        assert!(handler.subscriptions_state.all_topics().is_empty());
+        assert!(
+            handler
+                .subscriptions_state
+                .pending_unsubscribe_topics()
+                .is_empty()
+        );
+        assert!(!handler.subscriptions.contains_key(&topic));
+    }
+
+    #[rstest]
+    fn delayed_unsubscribe_error_does_not_fail_new_subscribe() {
+        let mut handler = create_handler();
+
+        let arg = OKXWebSocketArg {
+            channel: OKXWsChannel::Books,
+            inst_type: None,
+            inst_family: None,
+            inst_id: Some(Ustr::from("BTC-USDT")),
+            bar: None,
+        };
+
+        let topic = topic_from_websocket_arg(&arg);
+        handler.subscriptions_state.mark_subscribe(&topic);
+        handler.subscriptions_state.mark_unsubscribe(&topic);
+        handler.subscriptions_state.mark_subscribe(&topic);
+
+        let subscribe_failed = handler.handle_subscription_error(
+            &arg,
+            "60035",
+            "Unsubscribe failed, wrong URL or channel:books,instId:BTC-USDT doesn't exist.",
+        );
+
+        assert!(!subscribe_failed);
+        assert_eq!(handler.subscriptions_state.all_topics(), vec![topic]);
+        assert_eq!(handler.subscriptions_state.len(), 1);
+        assert!(
+            handler
+                .subscriptions_state
+                .pending_subscribe_topics()
+                .is_empty()
+        );
+        assert!(
+            handler
+                .subscriptions_state
+                .pending_unsubscribe_topics()
+                .is_empty()
+        );
+    }
+
+    #[rstest]
+    #[case("Wrong URL or channel:")]
+    #[case("Subscribe failed, wrong URL or channel:")]
+    #[case("Unsubscribe failed, wrong URL or channel:")]
+    fn test_subscription_arg_from_error_message_matches_mainnet_shape(#[case] prefix: &str) {
+        let msg = format!(
+            "{prefix}books,instId:BTC-USDT-SWAP doesn't exist. Please use the \
+                   correct URL, channel and parameters referring to API document."
+        );
+
+        let arg = subscription_arg_from_error_message(&msg).unwrap();
 
         assert_eq!(arg.channel, OKXWsChannel::Books);
         assert_eq!(arg.inst_id, Some(Ustr::from("BTC-USDT-SWAP")));
@@ -2119,7 +2429,7 @@ mod tests {
         );
     }
 
-    #[derive(serde::Deserialize, Debug, PartialEq)]
+    #[derive(Debug, PartialEq, serde::Deserialize)]
     struct ParseArrayItem {
         value: i64,
     }
@@ -2152,6 +2462,79 @@ mod tests {
         let data = json!([{"value": "bad"}]);
         let parsed: Option<Vec<ParseArrayItem>> = parse_array_items(data, "test", false);
         assert!(parsed.is_none());
+    }
+
+    #[rstest]
+    #[case::absent(None, None)]
+    #[case::empty(Some(""), None)]
+    #[case::fok(Some("fok"), Some(OKXAdvanceOrderType::Fok))]
+    #[case::ioc(Some("ioc"), Some(OKXAdvanceOrderType::Ioc))]
+    #[case::unknown(Some("newType"), Some(OKXAdvanceOrderType::Other("newType".to_string())))]
+    fn test_decode_algo_order_legacy_advance_type(
+        #[case] wire_type: Option<&str>,
+        #[case] expected: Option<OKXAdvanceOrderType>,
+    ) {
+        let frame: Value = serde_json::from_str(&load_test_json("ws_orders_algo.json")).unwrap();
+        let mut value = frame["data"][0].clone();
+        if let Some(wire_type) = wire_type {
+            value["advanceOrdType"] = json!(wire_type);
+        }
+
+        let order: OKXAlgoOrderMsg = serde_json::from_value(value).unwrap();
+
+        assert_eq!(order.advance_ord_type, expected);
+        assert!(order.adv_chase_params.is_empty());
+        assert!(order.sub_algo_id_list.is_empty());
+    }
+
+    #[rstest]
+    fn test_route_chase_trigger_preserves_spawned_algo_id() {
+        let handler = create_handler();
+        let text = load_test_json("ws_orders_algo_chase.json");
+        let frame = OKXWsFeedHandler::parse_raw_message(
+            tokio_tungstenite::tungstenite::Message::text(text),
+        );
+
+        let Some(OKXWsFrame::Data { arg, data, .. }) = frame else {
+            panic!("Expected an algo orders data frame");
+        };
+
+        let Some(OKXWsMessage::AlgoOrders(orders)) = handler.route_data_message(arg, data) else {
+            panic!("Expected routed algo orders");
+        };
+
+        let [pending, triggered] = orders.as_slice() else {
+            panic!("Expected both algo orders, received {}", orders.len());
+        };
+
+        assert_eq!(pending.state, OKXAlgoOrderStatus::Live);
+        assert_eq!(pending.advance_ord_type, Some(OKXAdvanceOrderType::Chase));
+        assert!(pending.sub_algo_id_list.is_empty());
+        assert_eq!(
+            pending.adv_chase_params,
+            [OKXChaseParams {
+                chase_type: Some(OKXChaseType::Distance),
+                chase_val: Some(Decimal::ZERO),
+                max_chase_type: None,
+                max_chase_val: None,
+            }],
+        );
+
+        assert_eq!(triggered.algo_id, "706620792746729473");
+        assert_eq!(triggered.state, OKXAlgoOrderStatus::Effective);
+        assert_eq!(triggered.advance_ord_type, Some(OKXAdvanceOrderType::Chase));
+        assert_eq!(triggered.ord_id, "");
+        assert!(triggered.ord_id_list.is_empty());
+        assert_eq!(triggered.sub_algo_id_list, ["706620792746729999"]);
+        assert_eq!(
+            triggered.adv_chase_params,
+            [OKXChaseParams {
+                chase_type: Some(OKXChaseType::Ratio),
+                chase_val: Some(Decimal::new(4, 3)),
+                max_chase_type: Some(OKXChaseType::Distance),
+                max_chase_val: Some(Decimal::new(16525, 2)),
+            }],
+        );
     }
 
     #[rstest]
@@ -2261,6 +2644,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
         handler.inner = Some(Arc::new(client));
@@ -2386,6 +2770,7 @@ mod tests {
         assert!(!peer.handler.pending_sends.front().unwrap().attempted);
         assert!(!peer.handler.auth_tracker.is_authenticated());
         assert!(!peer.handler.can_send_pending());
+        assert!(peer.handler.sent_requests.is_empty());
         assert!(peer.frames.try_recv().is_err());
         assert!(peer.messages.try_recv().is_err());
 
@@ -2468,7 +2853,13 @@ mod tests {
         send.await;
         tokio::time::resume();
 
-        let failure = peer.messages.try_recv().unwrap().message;
+        let failure = peer
+            .messages
+            .try_recv()
+            .unwrap()
+            .message
+            .into_standard()
+            .unwrap();
         assert!(matches!(failure, OKXWsMessage::SendFailed {
             request_id, client_order_ids, op: Some(OKXWsOperation::CancelOrder),
             error: OKXWsError::TransportSend(SendError::Timeout),
@@ -2485,6 +2876,7 @@ mod tests {
         );
         assert!(!peer.handler.auth_tracker.is_authenticated());
         assert!(!peer.handler.can_send_pending());
+        assert!(peer.handler.sent_requests.is_empty());
         assert!(peer.messages.try_recv().is_err());
         peer.handler.inner.as_ref().unwrap().disconnect().await;
     }
@@ -2492,6 +2884,11 @@ mod tests {
     #[tokio::test]
     async fn pending_send_capacity_and_drop_report_each_command() {
         let mut peer = handler_peer().await;
+        peer.handler
+            .pending_sends
+            .push_back(order_send("sent-request".to_string(), 9_999));
+        peer.handler.send_pending().await;
+        peer.frames.recv().await.unwrap();
         peer.handler.auth_tracker.invalidate();
         for index in 0..PENDING_SENDS_CAPACITY {
             peer.handler
@@ -2512,7 +2909,13 @@ mod tests {
         let mut next = Box::pin(peer.handler.next());
         assert!(futures_util::poll!(next.as_mut()).is_pending());
         drop(next);
-        let overflow = peer.messages.try_recv().unwrap().message;
+        let overflow = peer
+            .messages
+            .try_recv()
+            .unwrap()
+            .message
+            .into_standard()
+            .unwrap();
         assert!(
             matches!(overflow, OKXWsMessage::SendFailed { request_id, client_order_ids, op: Some(OKXWsOperation::AmendOrder), error: OKXWsError::TransportSend(SendError::BufferFull) }
             if request_id == "overflow" && client_order_ids == vec![ClientOrderId::from("OOVERFLOW")])
@@ -2540,7 +2943,13 @@ mod tests {
         peer.handler.inner.as_ref().unwrap().disconnect().await;
         drop(peer.handler);
         for index in 0..PENDING_SENDS_CAPACITY {
-            let message = peer.messages.try_recv().unwrap().message;
+            let message = peer
+                .messages
+                .try_recv()
+                .unwrap()
+                .message
+                .into_standard()
+                .unwrap();
 
             let OKXWsMessage::SendFailed {
                 request_id,
@@ -2569,7 +2978,13 @@ mod tests {
             }
         }
 
-        let unread = peer.messages.try_recv().unwrap().message;
+        let unread = peer
+            .messages
+            .try_recv()
+            .unwrap()
+            .message
+            .into_standard()
+            .unwrap();
         assert!(
             matches!(unread, OKXWsMessage::SendFailed { request_id, client_order_ids, op: Some(OKXWsOperation::Order), error: OKXWsError::TransportSend(SendError::Closed) }
             if request_id == "unread" && client_order_ids == vec![ClientOrderId::from("OUNREAD")])
@@ -2818,13 +3233,28 @@ mod tests {
         peer.server.abort();
     }
 
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
     #[tokio::test]
-    async fn reconnect_preserves_buffered_order_events() {
+    async fn reconnect_preserves_buffered_order_events(#[case] empty_refusal: bool) {
         let mut peer = handler_peer().await;
         let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
         peer.handler.raw_rx = raw_rx;
-        let fixture: Value =
+        let mut fixture: Value =
             serde_json::from_str(&load_test_json("ws_reconnect_queued_frames.json")).unwrap();
+        let mut pending = order_send("request-17".to_string(), 17);
+        pending.request_id = Some("queued-response-17".to_string());
+        pending.op = Some(OKXWsOperation::Order);
+        peer.handler.pending_sends.push_back(pending);
+        peer.handler.send_pending().await;
+        peer.frames.recv().await.unwrap();
+
+        if empty_refusal {
+            fixture["response"]["code"] = json!("50124");
+            fixture["response"]["msg"] = json!("Market permission denied");
+            fixture["response"]["data"] = json!([]);
+        }
         let orders = load_test_json("ws_orders.json");
         let orders_frame: Value = serde_json::from_str(&orders).unwrap();
         let expected_orders: Vec<OKXOrderMsg> =
@@ -2865,6 +3295,7 @@ mod tests {
             code,
             msg,
             data,
+            client_order_ids,
         }) = response
         else {
             panic!("expected buffered order response, received {response:?}");
@@ -2876,11 +3307,71 @@ mod tests {
         );
         assert_eq!(id.as_deref(), Some("queued-response-17"));
         assert_eq!(op, OKXWsOperation::Order);
-        assert_eq!(code, "0");
-        assert_eq!(msg, "");
+        assert_eq!(code, if empty_refusal { "50124" } else { "0" });
+        assert_eq!(client_order_ids, vec![ClientOrderId::from("OQUEUED17")]);
+        assert!(peer.handler.sent_requests.is_empty());
+        assert_eq!(msg, fixture["response"]["msg"].as_str().unwrap());
         assert_eq!(data, *fixture["response"]["data"].as_array().unwrap());
         assert!(peer.handler.pending_messages.is_empty());
         assert!(peer.frames.try_recv().is_err());
+        peer.handler.inner.as_ref().unwrap().disconnect().await;
+        peer.server.abort();
+    }
+
+    #[rstest]
+    #[case::login("login_error", false, true)]
+    #[case::key("api_key_error", false, true)]
+    #[case::login_rate_limit("login_rate_limit", false, true)]
+    #[case::login_method("login_method_error", false, true)]
+    #[case::subscription("subscription_error", false, false)]
+    #[case::authenticated("api_key_error", true, false)]
+    #[tokio::test]
+    async fn authentication_error_frame_resolves_only_rejected_login(
+        #[case] fixture_key: &str,
+        #[case] authenticated: bool,
+        #[case] rejected: bool,
+    ) {
+        let mut peer = handler_peer().await;
+        peer.handler.requires_auth = true;
+        let mut pending = peer.handler.auth_tracker.begin();
+        if authenticated {
+            peer.handler.auth_tracker.succeed();
+            assert_eq!(pending.try_recv().unwrap(), Ok(()));
+        }
+
+        let fixture: Value =
+            serde_json::from_str(&load_test_json("ws_reconnect_queued_frames.json")).unwrap();
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        peer.handler.raw_rx = raw_rx;
+        raw_tx
+            .send((0, Message::Text(fixture[fixture_key].to_string().into())).into())
+            .unwrap();
+
+        let message = peer.handler.next().await.unwrap();
+
+        let OKXWsMessage::Error(error) = message else {
+            panic!("expected venue error");
+        };
+
+        assert_eq!(error.code, fixture[fixture_key]["code"].as_str().unwrap());
+        assert_eq!(error.message, fixture[fixture_key]["msg"].as_str().unwrap());
+        assert_eq!(peer.handler.auth_tracker.is_authenticated(), authenticated);
+
+        if rejected {
+            assert_eq!(
+                pending.try_recv().unwrap(),
+                Err(format!(
+                    "OKX authentication error {}: {}",
+                    error.code, error.message
+                ))
+            );
+        } else if !authenticated {
+            assert!(matches!(
+                pending.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+        }
+
         peer.handler.inner.as_ref().unwrap().disconnect().await;
         peer.server.abort();
     }
@@ -2932,7 +3423,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
-            let mut header = [0u8; 1];
+            let mut header = [0_u8; 1];
             tokio::io::AsyncReadExt::read_exact(socket.get_mut(), &mut header)
                 .await
                 .unwrap();
@@ -2971,6 +3462,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
         handler.inner = Some(Arc::new(client));
@@ -2979,7 +3471,12 @@ mod tests {
             .pending_sends
             .push_back(order_send("x".repeat(64 * 1024 * 1024), 17));
         handler.send_pending().await;
-        let failure = messages.try_recv().unwrap().message;
+        let failure = messages
+            .try_recv()
+            .unwrap()
+            .message
+            .into_standard()
+            .unwrap();
 
         let OKXWsMessage::SendFailed {
             request_id,
@@ -2999,7 +3496,8 @@ mod tests {
             OKXWsError::TransportSend(SendError::BrokenPipe(_) | SendError::WriteTimeout)
         ));
         assert!(handler.pending_sends.is_empty());
-        let client = handler.inner.as_ref().unwrap();
+        assert!(handler.sent_requests.contains_key(&"17".to_string()));
+        let client = Arc::clone(handler.inner.as_ref().unwrap());
         tokio::time::timeout(Duration::from_secs(10), async {
             while client.connection_epoch() == 0 || !client.is_active() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3014,6 +3512,20 @@ mod tests {
             .unwrap();
         assert_eq!(frames.recv().await.unwrap(), "recovered-control");
         assert!(frames.try_recv().is_err());
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        handler.raw_rx = raw_rx;
+        raw_tx
+            .send((0,Message::Text(
+                json!({"id":"17", "op":"cancel-order", "code":"50124", "msg":"Refused", "data":[]})
+                    .to_string()
+                    .into(),
+            )).into())
+            .unwrap();
+        let response = handler.next().await.unwrap();
+        assert!(matches!(response, OKXWsMessage::OrderResponse {
+            op: OKXWsOperation::CancelOrder, client_order_ids, ..
+        } if client_order_ids == vec![ClientOrderId::from("OQUEUED17")]));
+        assert!(handler.sent_requests.is_empty());
         client.disconnect().await;
         server.abort();
     }
@@ -3049,7 +3561,7 @@ mod tests {
         handler: OKXWsFeedHandler,
         commands: tokio::sync::mpsc::UnboundedSender<HandlerCommand>,
         frames: tokio::sync::mpsc::UnboundedReceiver<String>,
-        messages: tokio::sync::mpsc::UnboundedReceiver<TimingEnvelope<OKXWsMessage>>,
+        messages: tokio::sync::mpsc::UnboundedReceiver<TimingEnvelope<OKXWsInbound<OKXWsMessage>>>,
         server: tokio::task::JoinHandle<()>,
     }
 
@@ -3098,6 +3610,7 @@ mod tests {
             AuthTracker::new(),
             true,
             SubscriptionState::new(OKX_WS_TOPIC_DELIMITER),
+            Arc::new(DashMap::new()),
             get_atomic_clock_realtime(),
         );
         client.set_auth_tracker(handler.auth_tracker.clone(), false);
@@ -3122,5 +3635,361 @@ mod tests {
             op: Some(OKXWsOperation::CancelOrder),
             attempted: false,
         }
+    }
+
+    #[rstest]
+    #[case::submit_rejected(OKXWsOperation::Order, "50124", true)]
+    #[case::batch_submit_rejected(OKXWsOperation::BatchOrders, "50124", true)]
+    #[case::cancel_rejected(OKXWsOperation::CancelOrder, "50124", true)]
+    #[case::batch_cancel_rejected(OKXWsOperation::BatchCancelOrders, "50124", true)]
+    #[case::amend_rejected(OKXWsOperation::AmendOrder, "50124", true)]
+    #[case::batch_amend_rejected(OKXWsOperation::BatchAmendOrders, "50124", true)]
+    #[case::submit_expired(OKXWsOperation::Order, "50036", true)]
+    #[case::batch_submit_expired(OKXWsOperation::BatchOrders, "50036", true)]
+    #[case::amend_expired(OKXWsOperation::AmendOrder, "50036", true)]
+    #[case::batch_amend_expired(OKXWsOperation::BatchAmendOrders, "50036", true)]
+    #[case::submit_timeout(OKXWsOperation::Order, "50004", false)]
+    #[case::cancel_timeout(OKXWsOperation::CancelOrder, "50004", false)]
+    #[case::amend_timeout(OKXWsOperation::AmendOrder, "50004", false)]
+    #[case::system_busy(OKXWsOperation::Order, "50013", false)]
+    #[case::success(OKXWsOperation::Order, "0", false)]
+    #[case::all_failed_without_details(OKXWsOperation::BatchOrders, "1", false)]
+    #[case::partially_succeeded_without_details(OKXWsOperation::BatchOrders, "2", false)]
+    #[tokio::test]
+    async fn empty_order_response_preserves_command_outcome(
+        #[case] op: OKXWsOperation,
+        #[case] code: &str,
+        #[case] rejected: bool,
+        #[values(false, true)] omit_data: bool,
+    ) {
+        let mut peer = handler_peer().await;
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        peer.handler.raw_rx = raw_rx;
+        let mut pending = order_send("request-17".to_string(), 17);
+        pending.op = Some(op.clone());
+        if matches!(
+            op,
+            OKXWsOperation::BatchOrders
+                | OKXWsOperation::BatchCancelOrders
+                | OKXWsOperation::BatchAmendOrders
+        ) {
+            pending
+                .client_order_ids
+                .push(ClientOrderId::from("OQUEUED18"));
+        }
+        let client_order_ids = pending.client_order_ids.clone();
+        peer.handler.pending_sends.push_back(pending);
+        peer.handler.send_pending().await;
+        assert_eq!(peer.frames.recv().await.unwrap(), "request-17");
+
+        let mut response =
+            json!({"id":"17", "op":op, "code":code, "msg":"Venue reason", "data":[]});
+
+        if omit_data {
+            response.as_object_mut().unwrap().remove("data");
+        }
+        raw_tx
+            .send((0, Message::Text(response.to_string().into())).into())
+            .unwrap();
+        let response = peer.handler.next().await.unwrap();
+        let unrelated = ClientOrderId::from("OUNRELATED");
+        let mut tracked_ids = client_order_ids.clone();
+        tracked_ids.push(unrelated);
+        let (events, state) = dispatch_response(response, &tracked_ids);
+
+        assert_eq!(
+            events.len(),
+            if rejected { client_order_ids.len() } else { 0 }
+        );
+        assert!(state.order_identity(unrelated).is_some());
+        assert!(state.pending_orders.contains_key(unrelated.as_str()));
+        assert!(state.pending_cancels.contains_key(unrelated.as_str()));
+        assert!(state.pending_amends.contains_key(unrelated.as_str()));
+        let submit = matches!(op, OKXWsOperation::Order | OKXWsOperation::BatchOrders);
+
+        for (index, client_order_id) in client_order_ids.into_iter().enumerate() {
+            assert_eq!(
+                state.order_identity(client_order_id).is_some(),
+                !(submit && rejected)
+            );
+            assert_eq!(
+                state.pending_orders.contains_key(client_order_id.as_str()),
+                !(submit && rejected)
+            );
+            assert_eq!(
+                state.pending_cancels.contains_key(client_order_id.as_str()),
+                !(!submit
+                    && rejected
+                    && matches!(
+                        op,
+                        OKXWsOperation::CancelOrder | OKXWsOperation::BatchCancelOrders
+                    ))
+            );
+            assert_eq!(
+                state.pending_amends.contains_key(client_order_id.as_str()),
+                !(!submit
+                    && rejected
+                    && matches!(
+                        op,
+                        OKXWsOperation::AmendOrder | OKXWsOperation::BatchAmendOrders
+                    ))
+            );
+
+            if rejected {
+                let reason = format!("OKX error {code}: Venue reason");
+
+                match &events[index] {
+                    ExecutionEvent::Order(OrderEventAny::Rejected(event)) if submit => {
+                        assert_eq!(event.client_order_id, client_order_id);
+                        assert_eq!(event.reason.as_str(), reason);
+                    }
+                    ExecutionEvent::Order(OrderEventAny::CancelRejected(event))
+                        if matches!(
+                            op,
+                            OKXWsOperation::CancelOrder | OKXWsOperation::BatchCancelOrders
+                        ) =>
+                    {
+                        assert_eq!(event.client_order_id, client_order_id);
+                        assert_eq!(event.reason.as_str(), reason);
+                    }
+                    ExecutionEvent::Order(OrderEventAny::ModifyRejected(event))
+                        if matches!(
+                            op,
+                            OKXWsOperation::AmendOrder | OKXWsOperation::BatchAmendOrders
+                        ) =>
+                    {
+                        assert_eq!(event.client_order_id, client_order_id);
+                        assert_eq!(event.reason.as_str(), reason);
+                    }
+                    event => panic!("Unexpected event: {event:?}"),
+                }
+            }
+        }
+        peer.handler.inner.as_ref().unwrap().disconnect().await;
+        peer.server.abort();
+    }
+
+    #[tokio::test]
+    async fn order_response_correlates_only_once_with_matching_request() {
+        let mut peer = handler_peer().await;
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        peer.handler.raw_rx = raw_rx;
+        for index in [17, 29] {
+            peer.handler
+                .pending_sends
+                .push_back(order_send(format!("request-{index}"), index));
+            peer.handler.send_pending().await;
+            peer.frames.recv().await.unwrap();
+        }
+
+        let mut correlated = Vec::new();
+
+        for (id, op) in [
+            (Some("unknown"), OKXWsOperation::CancelOrder),
+            (None, OKXWsOperation::CancelOrder),
+            (Some("17"), OKXWsOperation::Order),
+            (Some("29"), OKXWsOperation::CancelOrder),
+            (Some("29"), OKXWsOperation::CancelOrder),
+            (Some("17"), OKXWsOperation::CancelOrder),
+        ] {
+            raw_tx
+                .send(
+                    (
+                        0,
+                        Message::Text(
+                            json!({"id":id, "op":op, "code":"50124", "msg":"Refused", "data":[]})
+                                .to_string()
+                                .into(),
+                        ),
+                    )
+                        .into(),
+                )
+                .unwrap();
+            let response = peer.handler.next().await.unwrap();
+            let OKXWsMessage::OrderResponse {
+                client_order_ids, ..
+            } = &response
+            else {
+                panic!("Expected order response");
+            };
+            correlated.push(client_order_ids.clone());
+        }
+
+        assert_eq!(
+            correlated,
+            vec![
+                vec![],
+                vec![],
+                vec![],
+                vec![ClientOrderId::from("OQUEUED29")],
+                vec![],
+                vec![ClientOrderId::from("OQUEUED17")]
+            ]
+        );
+        assert!(peer.handler.sent_requests.is_empty());
+        peer.handler.inner.as_ref().unwrap().disconnect().await;
+        peer.server.abort();
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn nonempty_batch_response_keeps_per_item_outcomes(#[case] reverse: bool) {
+        let mut peer = handler_peer().await;
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        peer.handler.raw_rx = raw_rx;
+        let ids = [
+            ClientOrderId::from("OSUCCESS"),
+            ClientOrderId::from("OREJECTED"),
+            ClientOrderId::from("OTIMEOUT"),
+        ];
+        let mut pending = order_send("request-17".to_string(), 17);
+        pending.op = Some(OKXWsOperation::BatchOrders);
+        pending.client_order_ids = ids.to_vec();
+        peer.handler.pending_sends.push_back(pending);
+        peer.handler.send_pending().await;
+        peer.frames.recv().await.unwrap();
+        let mut data = vec![
+            json!({"clOrdId":"OSUCCESS", "sCode":"0", "sMsg":"", "ordId":"771"}),
+            json!({"clOrdId":"OREJECTED", "sCode":"51000", "sMsg":"Invalid size"}),
+            json!({"clOrdId":"OTIMEOUT", "sCode":"50004", "sMsg":"Timeout"}),
+        ];
+
+        if reverse {
+            data.reverse();
+        }
+
+        raw_tx.send((0,Message::Text(json!({"id":"17", "op":"batch-orders", "code":"2", "msg":"Partial failure", "data":data}).to_string().into())).into()).unwrap();
+        let response = peer.handler.next().await.unwrap();
+        let (events, state) = dispatch_response(response, &ids);
+        raw_tx.send((0,Message::Text(json!({"id":"17", "op":"batch-orders", "code":"50124", "msg":"Late reply", "data":[]}).to_string().into())).into()).unwrap();
+        let duplicate = peer.handler.next().await.unwrap();
+        let OKXWsMessage::OrderResponse {
+            client_order_ids, ..
+        } = duplicate
+        else {
+            panic!("Expected order response");
+        };
+
+        assert_eq!(events.len(), 1);
+        assert!(
+            matches!(&events[0], ExecutionEvent::Order(OrderEventAny::Rejected(event)) if event.client_order_id == ids[1] && event.reason.as_str() == "OKX error 51000: Invalid size")
+        );
+        assert!(state.order_identity(ids[0]).is_some());
+        assert!(!state.pending_orders.contains_key(ids[0].as_str()));
+        assert!(state.order_identity(ids[1]).is_none());
+        assert!(state.order_identity(ids[2]).is_some());
+        assert!(state.pending_orders.contains_key(ids[2].as_str()));
+        assert!(client_order_ids.is_empty());
+        assert!(peer.handler.sent_requests.is_empty());
+        peer.handler.inner.as_ref().unwrap().disconnect().await;
+        peer.server.abort();
+    }
+
+    #[tokio::test]
+    async fn order_response_correlation_is_bounded_and_expires() {
+        let mut peer = handler_peer().await;
+        let (raw_tx, raw_rx) = tokio::sync::mpsc::unbounded_channel();
+        peer.handler.raw_rx = raw_rx;
+        for index in 0..=PENDING_SENDS_CAPACITY {
+            peer.handler
+                .pending_sends
+                .push_back(order_send(format!("request-{index}"), index));
+            peer.handler.send_pending().await;
+            peer.frames.recv().await.unwrap();
+        }
+        assert_eq!(peer.handler.sent_requests.len(), PENDING_SENDS_CAPACITY);
+        assert!(!peer.handler.sent_requests.contains_key(&"0".to_string()));
+
+        tokio::time::pause();
+        tokio::time::advance(ORDER_RESPONSE_TTL).await;
+        raw_tx
+            .send((0,Message::Text(
+                json!({"id":"1", "op":"cancel-order", "code":"50124", "msg":"Too late", "data":[]})
+                    .to_string()
+                    .into(),
+            )).into())
+            .unwrap();
+        let response = peer.handler.next().await.unwrap();
+        tokio::time::resume();
+        let OKXWsMessage::OrderResponse {
+            client_order_ids, ..
+        } = response
+        else {
+            panic!("Expected order response");
+        };
+
+        assert!(client_order_ids.is_empty());
+        assert!(!peer.handler.sent_requests.contains_key(&"1".to_string()));
+        peer.commands.send(HandlerCommand::Disconnect).unwrap();
+        assert!(peer.handler.next().await.is_none());
+        assert!(peer.handler.sent_requests.is_empty());
+        peer.server.abort();
+    }
+
+    fn dispatch_response(
+        response: OKXWsMessage,
+        client_order_ids: &[ClientOrderId],
+    ) -> (Vec<ExecutionEvent>, WsDispatchState) {
+        let state = WsDispatchState::default();
+        let strategy_id = StrategyId::from("PROBE-007");
+        let instrument_id = InstrumentId::from("BTC-USDT-SWAP.OKX");
+
+        for &client_order_id in client_order_ids {
+            state.order_identities.insert(
+                client_order_id,
+                OrderIdentity {
+                    client_order_id,
+                    strategy_id,
+                    instrument_id,
+                    order_side: OrderSide::Buy,
+                    order_type: OrderType::Limit,
+                },
+            );
+
+            for pending in [
+                &state.pending_orders,
+                &state.pending_cancels,
+                &state.pending_amends,
+            ] {
+                pending.insert(
+                    client_order_id.to_string(),
+                    PendingOrderInfo {
+                        trader_id: TraderId::from("TRADER-009"),
+                        strategy_id,
+                        instrument_id,
+                    },
+                );
+            }
+        }
+        let clock = get_atomic_clock_realtime();
+        let account_id = AccountId::from("OKX-009");
+        let mut emitter = ExecutionEventEmitter::new(
+            clock,
+            TraderId::from("TRADER-009"),
+            account_id,
+            AccountType::Margin,
+            None,
+        );
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        emitter.set_sender(sender);
+        dispatch_ws_message(
+            response,
+            &emitter,
+            &state,
+            account_id,
+            AccountType::Margin,
+            &AtomicMap::new(),
+            &mut FeeCache::new(),
+            &mut FilledQtyCache::new(),
+            &mut AHashMap::new(),
+            clock,
+        );
+        let mut events = Vec::new();
+        while let Ok(event) = receiver.try_recv() {
+            events.push(event);
+        }
+        (events, state)
     }
 }

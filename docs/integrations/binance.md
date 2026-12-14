@@ -140,6 +140,7 @@ The adapter maps `TRADIFI_PERPETUAL` listings to
 | ------------------------------------------------------------ | -------------------- |
 | `EQUITY`, `CN_EQUITY`, `KR_EQUITY`, `HK_EQUITY`, `PREMARKET` | Equity               |
 | `COMMODITY`                                                  | Commodity            |
+| `FX`                                                         | FX                   |
 
 Listings with other or missing values are skipped with a warning.
 
@@ -326,6 +327,10 @@ response. Retrying could create a duplicate order or apply a second amendment.
 - Strategy code must not resubmit a command while its result is ambiguous. Wait for reconciliation
   or query the order by its client order ID.
 
+The Futures execution client checks its cancellation attempts and owned orders still pending cancellation
+at disconnect. It returns an error if any affected order lacks terminal confirmation.
+These orders may remain open at Binance. Query each by its client order ID before retrying cancellation.
+
 `BinanceDataClientConfig` and `BinanceExecutionClientConfig` expose `max_retries`,
 `retry_delay_initial_ms`, and `retry_delay_max_ms` for HTTP GET requests. Transient read failures
 retry with bounded exponential backoff and fresh authentication fields. A venue `Retry-After`
@@ -353,6 +358,19 @@ positions are removed, unresolved instruments and other conversion failures also
 position fails, `generate_position_status_reports` returns an error with the failure count instead
 of an incomplete report set. See
 [instrument availability](../concepts/execution/reconciliation.md#instrument-availability).
+
+#### Futures margin calculations
+
+USD-M and COIN-M Futures instruments use an initial margin factor of `1`. With the default
+`LeveragedMarginModel`, local initial margin equals notional divided by the cached account leverage.
+
+Margin accounts start at 1x leverage and require the full notional until their cached leverage changes.
+Setting `futures_leverages` requests venue leverage but does not update the cached account leverage.
+
+Local maintenance margin equals notional divided by cached account leverage, multiplied by the
+`margin_maint` factor of `0.1`. This calculation does not model Binance's bracket-specific maintenance ratios
+for [USD-M](https://developers.binance.com/docs/derivatives/usds-margined-futures/account/rest-api/Notional-and-Leverage-Brackets)
+or [COIN-M](https://developers.binance.com/docs/derivatives/coin-margined-futures/account/rest-api/Notional-Bracket-for-Pair).
 
 ### Risk events
 
@@ -420,7 +438,36 @@ formula does not account for contract size. Configure `default_taker_fee` on
 | Order status updates | ✓    | ✓            | ✓            | Real-time order state changes. |
 | Trade history        | ✓    | ✓            | ✓            | Execution and fill reports.    |
 
-#### Futures trade-history retention
+#### Startup recovery
+
+Mass status combines open orders with available closed-order history for orders created within the
+reconciliation lookback window. Orders created before that window can be missed even if they fill within it.
+Historical USD-M conditional orders retain their original client order IDs and order types when their parent
+orders appear in the queried history.
+
+For instruments without open orders or saved state, select them through `load_ids` with `load_all=False`,
+the provider's `symbols` filter, or `external_order_instrument_ids`. Broad `bases`, `quotes`, and
+`contract_types` filters alone do not add instruments to the startup history requests.
+
+History requests run sequentially per instrument. Long lookbacks, many instruments, or heavy order activity
+can exceed the node's default 30-second `timeout_reconciliation`. Use a bounded `reconciliation_lookback_mins`
+and increase that timeout when needed. With no lookback, Spot scans all available order history; Futures
+applies the 88-day window described below.
+
+An order-history failure drops that instrument's historical orders and marks the snapshot incomplete.
+Open orders, positions, fills, and other instruments' historical orders remain available. A failed
+fill-history request fails mass status.
+
+Spot startup history updates order facts only, including when `reconciliation_lookback_mins` is unset.
+Position recovery requires saved owned orders and positions in the configured cache backing store.
+Wallet balances do not establish ownership of individual positions. Startup history does not create missing
+Spot positions or advance stale saved positions.
+
+#### Futures history retention
+
+Binance omits canceled or expired Futures orders with no fills once their creation time is more than three
+days old. It also omits orders created more than 90 days ago. Recovery depends on the history Binance retains;
+`reports_complete` does not detect orders removed by these venue limits.
 
 Binance retains USD-M and COIN-M account trades for the past three months. Binance does not define whether
 this means calendar months or a fixed duration. Thus, the adapter uses the most recent 88 days as its complete
@@ -694,7 +741,7 @@ original_futures = decode_binance_futures_client_order_id(encoded_futures)
 # Returns "O-20200101-000000-000-000-0"
 ```
 
-Strings without the broker prefix pass through unchanged, so these are safe
+Strings without the integration prefix pass through unchanged, so these are safe
 to call on any `clientOrderId` value.
 
 :::note
@@ -719,6 +766,14 @@ with these flags:
 
 - Every snapshot delta carries `F_SNAPSHOT`, and the final delta carries `F_SNAPSHOT | F_LAST`.
 - A snapshot without levels is a lone `Clear` that empties the book.
+
+Native `OrderBookDepth` subscriptions require `L2_MBP` and support up to 20 levels per side, with
+10 levels by default. They use the 20-level partial-book stream and limit each published snapshot
+to the requested depth. Native depth and delta subscriptions share that stream when both request
+20-level source data; unsubscribing either consumer leaves the other active. A conflicting delta
+depth or update speed requires unsubscribing before changing the stream.
+Native depth also publishes companion snapshot deltas. It cannot share an instrument with an
+`L1_MBP` delta subscription.
 
 ### Futures L2 subscriptions
 
@@ -791,7 +846,9 @@ Synchronization starts at the first diff after a subscription or data WebSocket 
 1. Diffs are buffered and a REST snapshot is requested.
 1. Buffered diffs covered by the snapshot's `lastUpdateId` are dropped.
 1. The remaining diffs must continue from the snapshot. Otherwise another snapshot is requested.
-1. The snapshot is sent to the `DataEngine`, followed by the remaining buffered diffs.
+1. The snapshot is sent to the `DataEngine`, followed by the remaining buffered diffs. A buffered
+   diff received before the snapshot takes the snapshot's `ts_init`, so replayed diffs never sort
+   before the snapshot.
 1. Each later diff is validated against the previous one before it is sent.
 
 Each diff must continue from the snapshot or the previous diff:
@@ -905,9 +962,18 @@ trade count, taker-buy base volume, and taker-buy quote volume. Historical core 
 Request `BinanceBar` custom data with `bar_type` metadata to retain the extended fields in historical
 responses.
 
-Real-time trade subscriptions use the `<symbol>@aggTrade` stream on Futures, because Binance only
-publishes aggregated trades on the Futures WebSocket, and the individual `<symbol>@trade` stream on
-Spot.
+Real-time trade subscriptions use the individual `<symbol>@trade` stream on Spot and the
+`<symbol>@aggTrade` stream on Futures.
+
+Set `use_usdm_raw_trades=True` on a USD-M data client to subscribe to the raw `<symbol>@trade`
+stream on the `/public` route instead. Binance does not list this stream in its USD-M
+documentation, so aggregate trades remain the default. Binance publishes raw trades at their trade
+time, while it batches aggregate trades every 100 ms, so an aggregate trade can arrive up to about
+150 ms later. Each raw trade emits one `TradeTick` with the venue trade ID. An aggregate trade
+combines fills at one price and taker side into one `TradeTick` with the aggregate trade ID, so
+tick counts and trade IDs differ between the two settings. The adapter skips insurance fund, ADL,
+and zero-quantity `NA` messages, which the aggregate stream does not include. Spot and COIN-M
+clients reject the option.
 
 Historical trade requests without bounds use the recent-trades endpoint. A request with time bounds uses
 aggregate trades and accepts at most 1000 records, so the source follows the request rather than a config
@@ -1126,22 +1192,29 @@ The polling interval defaults to 3,600 seconds (60 minutes) and is configurable
 via `instrument_status_poll_secs` in the data client config. Set to `0` to
 disable polling entirely.
 
-On initial connect, the adapter seeds its status cache from the exchange info
-response without emitting events. Only subsequent polls that detect a status
-change emit `InstrumentStatus` events. If a symbol disappears from exchange
-info (e.g. after delisting or contract expiry), the adapter emits
-`NotAvailableForTrading`.
+On connect, the adapter caches statuses from exchange info without emitting events. On the first
+status subscription the data engine sends for an instrument, the client emits its cached status
+if available, even with polling disabled.
+Later polls and instrument cache refreshes emit status changes. If a tracked symbol disappears from exchange
+info after delisting or contract expiry, the adapter emits `NotAvailableForTrading`.
 
-Status polling does not reload instrument definitions. The separate `instrument_refresh_interval_secs` task
-performs a complete filtered catalog load. It atomically replaces the data-client and WebSocket lookup maps.
-Then it updates the status snapshot and sends the refreshed instruments to the data engine. It also refreshes
-the execution client precision cache.
+Status polling does not reload instrument definitions. The separate `update_instruments_interval_mins` task
+loads the configured instruments and their statuses from one `exchangeInfo` response. It atomically replaces
+the data client and WebSocket lookup maps, retaining cached definitions for symbols that still appear in
+the response but have stopped trading. Then it updates the status snapshot and sends the refreshed
+definitions to the data engine and execution client.
 
-The default full refresh interval is 3,600 seconds. Set it to `0` to disable it. Disconnect cancels the task,
+The default full refresh interval is 60 minutes. Set it to `0` to disable it. Disconnect cancels the task,
 and reconnect starts one replacement task with a new cancellation token.
 
-Catalog refreshes and status polls serialize their requests and snapshot updates so overlapping responses
+In data and execution configs, replace `instrument_refresh_interval_secs` with
+`update_instruments_interval_mins`. Divide values that are multiples of 60 by 60. For other values,
+choose a whole-minute interval. Keep `0` to disable refresh.
+
+Instrument cache refreshes and status polls serialize their requests and snapshot updates so overlapping responses
 cannot overwrite newer statuses or duplicate `InstrumentStatus` events. Each task keeps its own polling interval.
+The adapter also orders subscription replay with these updates so a replay cannot publish an older cached status
+after a newer one.
 
 ### Status mapping
 
@@ -1198,7 +1271,11 @@ to `Pause`, and every other value to `NotAvailableForTrading`.
 | TradingHalt       | Halt                   |
 | TradingCancelOnly | Halt                   |
 
-Unknown or undocumented Futures status values map to `NotAvailableForTrading`.
+For USD-M and COIN-M, a `TRADING` perpetual with a positive `deliveryDate` before
+2100-12-25 08:00 UTC emits `PreClose` with `is_trading = true`. Binance uses this delivery date
+to announce a scheduled delisting while the contract still trades. A `TRADING` perpetual with
+the placeholder date or a later value maps to `Trading`. Unknown or undocumented Futures
+status values map to `NotAvailableForTrading`.
 
 :::note
 Only instruments that are in a tradable state at connect time are tracked.
@@ -1342,9 +1419,10 @@ For the latest rate limits, query `/api/v3/exchangeInfo` (Spot) or `/fapi/v1/exc
 | `base_url_ws`                      | `None`    | Optional market WebSocket endpoint override.                                   |
 | `api_key` / `api_secret`           | `None`    | Required for Spot SBE; optional for public JSON and Futures data.              |
 | `spot_market_data_mode`            | `Sbe`     | `Json` keeps the credential-free Global Spot path. Binance US requires `Json`. |
+| `use_usdm_raw_trades`              | `False`   | Subscribe USD-M trades to raw `<symbol>@trade` instead of `<symbol>@aggTrade`. |
 | `instrument_provider`              | default   | Loading, filters, parser-warning, and commission policy.                       |
-| `instrument_refresh_interval_secs` | `3,600`   | Full catalog refresh interval; `0` disables it.                                |
-| `instrument_status_poll_secs`      | `3,600`   | Status-only exchange-info poll interval; `0` disables it.                      |
+| `update_instruments_interval_mins` | `60`      | Interval (minutes) between full instrument refreshes. `0` disables it.         |
+| `instrument_status_poll_secs`      | `3,600`   | Interval (seconds) between status-only exchange-info polls. `0` disables it.   |
 | `book_snapshot_timeout_secs`       | `10`      | Deadline for each diff-depth REST snapshot request; `0` disables it.           |
 | `proxy_url`                        | `None`    | Proxy applied to HTTP and every market WebSocket connection.                   |
 | `recv_window_ms`                   | `5,000`   | Signed HTTP receive window, inclusive range `1..=60000`.                       |
@@ -1367,7 +1445,7 @@ For the latest rate limits, query `/api/v3/exchangeInfo` (Spot) or `/fapi/v1/exc
 | `use_ws_trading`                   | `True`    | Use Global WebSocket order entry where supported; Binance US uses HTTP. |
 | `ws_trading_setup_timeout_ms`      | `10,000`  | WebSocket trading authentication and setup timeout.                     |
 | `instrument_provider`              | default   | Loading, filters, parser-warning, and commission policy.                |
-| `instrument_refresh_interval_secs` | `3,600`   | Execution precision-cache refresh interval; `0` disables it.            |
+| `update_instruments_interval_mins` | `60`      | Interval (minutes) between precision-cache refreshes. `0` disables it.  |
 | `proxy_url`                        | `None`    | Proxy applied to HTTP, private streams, and WebSocket trading.          |
 | `recv_window_ms`                   | `5,000`   | Signed HTTP and WebSocket receive window, inclusive range `1..=60000`.  |
 | `max_retries`                      | `3`       | Maximum retries for HTTP GET requests.                                  |

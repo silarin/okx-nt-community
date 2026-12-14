@@ -30,19 +30,19 @@ use crate::{
 };
 
 /// Terminal result of a Polymarket split, merge, or redeem operation.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketPositionOutcome",
     frozen
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[derive(Clone, Debug)]
 pub struct PyPolymarketPositionOutcome {
     inner: PolymarketPositionOutcome,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketPositionOutcome {
     /// Relayer terminal status: `confirmed`, `failed`, or `invalid`.
     #[getter]
@@ -100,19 +100,19 @@ impl PyPolymarketPositionOutcome {
 }
 
 /// Submitted position operation that can be polled to a terminal Relayer state.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketPositionTransaction"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[derive(Debug)]
 pub struct PyPolymarketPositionTransaction {
     transaction_id: String,
     inner: Option<PolymarketPositionTransaction>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketPositionTransaction {
     /// Relayer transaction identifier returned at submit time.
     #[getter]
@@ -156,18 +156,18 @@ impl From<PolymarketPositionTransaction> for PyPolymarketPositionTransaction {
 }
 
 /// Deposit Wallet client for split, merge, and redeem position operations.
+#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[pyclass(
     module = "nautilus_trader.adapters.polymarket",
     name = "PolymarketPositionClient"
 )]
-#[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
 #[derive(Debug)]
 pub struct PyPolymarketPositionClient {
     inner: Arc<PolymarketPositionClient>,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketPositionClient {
     #[new]
     #[pyo3(signature = (
@@ -243,11 +243,11 @@ impl PyPolymarketPositionClient {
         })
     }
 
-    /// Approves ExchangeV3 trading from the Deposit Wallet holding the assets.
+    /// Approves `ExchangeV3` trading from the Deposit Wallet holding the assets.
     ///
     /// `collateral_limit` is an explicit pUSD limit covering BUY spend plus fees. The same batch
-    /// enables ExchangeV3 to transfer V2 positions for SELL orders. It does not redeem positions.
-    /// The Relayer requires unlimited ExchangeV3 approvals and rejects this bounded request.
+    /// enables `ExchangeV3` to transfer V2 positions for SELL orders. It does not redeem positions.
+    /// The Relayer requires unlimited `ExchangeV3` approvals and rejects this bounded request.
     /// V2 trading from a Deposit Wallet therefore requires existing approvals.
     ///
     /// # Errors
@@ -335,6 +335,22 @@ impl PyPolymarketPositionClient {
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let tx = inner
                 .redeem_positions(&condition_id)
+                .await
+                .map_err(to_pyvalue_err)?;
+            Ok(PyPolymarketPositionTransaction::from(tx))
+        })
+    }
+
+    fn redeem_positions_batch<'py>(
+        &self,
+        py: Python<'py>,
+        condition_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = self.inner.clone();
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            let condition_ids = condition_ids.iter().map(String::as_str).collect::<Vec<_>>();
+            let tx = inner
+                .redeem_positions_batch(&condition_ids)
                 .await
                 .map_err(to_pyvalue_err)?;
             Ok(PyPolymarketPositionTransaction::from(tx))

@@ -25,7 +25,7 @@ build-info-event-store = []
 extension-module = [
   "nautilus-core/extension-module",
   "nautilus-model/extension-module",
-  "nautilus-indicators/extension-module",
+  "nautilus-indicators?/extension-module",
   "python",
   "pyo3/extension-module",
 ]
@@ -78,7 +78,6 @@ indexmap = { workspace = true }
 jiff = { workspace = true }
 log = { workspace = true }
 parking_lot = { workspace = true }
-regex = { workspace = true }
 rmp-serde = { workspace = true }
 rust_decimal = { workspace = true }
 serde = { workspace = true }
@@ -90,7 +89,6 @@ thiserror = { workspace = true }
 ustr = { workspace = true }
 
 alloy-primitives = { workspace = true, optional = true }
-madsim = { workspace = true, optional = true }
 pyo3 = { workspace = true, optional = true }
 pyo3-async-runtimes = { workspace = true, optional = true }
 pyo3-stub-gen = { workspace = true, optional = true }
@@ -100,6 +98,9 @@ tracing-subscriber = { workspace = true, optional = true }
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 libc = { workspace = true }
+
+[target.'cfg(madsim)'.dependencies]
+madsim = { workspace = true, optional = true }
 
 [dev-dependencies]
 nautilus-model = { workspace = true, features = ["test-support"] }
@@ -111,7 +112,6 @@ proptest = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
 rstest = { workspace = true }
-rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 tempfile = { workspace = true }
 toml = { workspace = true }

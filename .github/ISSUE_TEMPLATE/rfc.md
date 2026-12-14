@@ -26,8 +26,11 @@ This RFC concerns the independent OKX NT Community fork. Explain how the proposa
 
 ## Context
 
-What would you like to propose? This could be improvements, refinements, optimizations, process
-changes, or other significant topics.
+What problem are you trying to solve, and who does it affect?
+
+## Proposal
+
+What change do you propose, and how would it address the problem?
 
 ## Considerations
 
