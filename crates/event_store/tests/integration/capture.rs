@@ -1436,7 +1436,10 @@ fn position_flip_preserves_exact_fees_through_engine_capture_and_replay(
     let strategy_id = StrategyId::external();
     engine.register_oms_type(strategy_id, OmsType::Netting);
     let account_id = AccountId::from("SIM-001");
-    let position_id = PositionId::new(format!("{}-{strategy_id}", instrument.id()));
+    let position_id = cache
+        .borrow()
+        .external_netting_position_id(instrument.id(), account_id)
+        .unwrap();
     let mut snapshot_orders = Vec::new();
     let mut snapshot_position = None;
     let mut anchor_seq = 0;

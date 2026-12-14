@@ -8,12 +8,10 @@ for fork questions and [SECURITY.md](SECURITY.md) for private vulnerability repo
 ## Upstream baseline
 
 The recorded upstream integration is
-[`d702a89ce4`](https://github.com/nautechsystems/nautilus_trader/commit/d702a89ce4e54980447de493a2bf02efbf3aae6b),
-imported on 2 November 2026. This identifies the imported source snapshot, not a promise that the
-fork always tracks the newest upstream commit. The previous integration was
-[`f5754f916e`](https://github.com/nautechsystems/nautilus_trader/commit/f5754f916e51955cd468ad26796a3fdd8bd8a75c)
-through [PR #1](https://github.com/silarin/okx-nt-community/pull/1). Update this record with each
-upstream integration.
+[`5a973fbc22`](https://github.com/nautechsystems/nautilus_trader/commit/5a973fbc22418f1134202a23be3da655c7a924c3),
+imported on 13 December 2026. The previous integration was
+[`d702a89ce4`](https://github.com/nautechsystems/nautilus_trader/commit/d702a89ce4e54980447de493a2bf02efbf3aae6b)
+through [PR #12](https://github.com/silarin/okx-nt-community/pull/12).
 
 ## Maintained differences
 

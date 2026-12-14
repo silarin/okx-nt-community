@@ -6,22 +6,30 @@ Neither Nautech Systems Pty Ltd nor the official NautilusTrader project is affil
 endorses it, or provides support for it. Use [this fork's issues](https://github.com/silarin/okx-nt-community/issues)
 for questions about the changes maintained here.
 
-[NautilusTrader](https://nautilustrader.io) adapter for the [Coinbase Advanced Trade](https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/overview) API.
+[NautilusTrader](https://nautilustrader.io) adapter for the Coinbase Advanced Trade API.
 
-The `nautilus-coinbase` crate provides client bindings (HTTP & WebSocket) and data models
-for the official **Coinbase Advanced Trade API**.
+The `nautilus-coinbase` crate provides instrument loading, live market data, and order execution for
+spot, futures, and perpetuals through the **Coinbase Advanced Trade API**. It includes authenticated
+HTTP and WebSocket clients, live-node factories, and optional Python bindings.
+
+The official Coinbase Advanced Trade API reference can be found at
+<https://docs.cdp.coinbase.com/coinbase-app/advanced-trade-apis/overview>.
 
 ## Upstream NautilusTrader
 
-[NautilusTrader](https://nautilustrader.io) is an open-source, production-grade, Rust-native
-engine for multi-asset, multi-venue trading systems.
+[NautilusTrader](https://nautilustrader.io) is an open-source, production-grade, Rust-native trading engine
+with a deterministic, event-driven architecture for multi-asset, multi-venue systems.
 
-The system spans research, deterministic simulation, and live execution within a single
-event-driven architecture, providing research-to-live semantic parity.
+The system spans research, simulation, and live execution, providing research-to-live semantic parity.
+
+## Configuration
+
+See the [integration guide](../../../docs/integrations/coinbase.md) for client settings,
+credentials, and connection setup.
 
 ## Feature flags
 
-This crate provides feature flags to control source code inclusion during compilation:
+Feature flags control code inclusion for Rust builds and Python bindings:
 
 - `examples`: Enables the crate's example binaries.
 - `extension-module`: Builds as a Python extension module.
@@ -32,7 +40,10 @@ This crate provides feature flags to control source code inclusion during compil
 
 ## Documentation
 
-For the upstream API reference, see [the upstream docs](https://docs.rs/nautilus-coinbase) for more detailed usage.
+- [Upstream Rust API reference](https://docs.rs/nautilus-coinbase)
+- [Upstream integration guide](../../../docs/integrations/coinbase.md)
+- [Rust examples](examples/)
+- [Python examples](../../../examples/live/coinbase/)
 
 ## License
 

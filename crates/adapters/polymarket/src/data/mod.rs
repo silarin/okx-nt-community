@@ -23,6 +23,7 @@ mod lifecycle;
 mod requests;
 mod runtime;
 mod subscriptions;
+mod tick_recovery;
 
 #[cfg(test)]
 mod test_logging;
@@ -38,7 +39,7 @@ use std::{
 
 use dashmap::DashMap;
 use nautilus_common::{
-    cache::InstrumentLookupError,
+    cache::{CacheView, InstrumentLookupError},
     clients::{DataClient, execute_instrument_subscriptions},
     live::{dst::time::Instant, runner::get_data_event_sender, sender::EventSender},
     messages::{
@@ -108,7 +109,7 @@ pub(super) const NEW_MARKET_EMPTY_RECHECK_DELAY: Duration = Duration::from_milli
 
 /// Polymarket data client for live market data streaming.
 ///
-/// Integrates with the Nautilus DataEngine to provide:
+/// Integrates with the Nautilus `DataEngine` to provide:
 /// - Real-time order book snapshots and deltas via WebSocket
 /// - Quote ticks synthesized from book data
 /// - Trade ticks from last trade price messages
@@ -126,6 +127,7 @@ pub struct PolymarketDataClient {
     cancellation_token: CancellationToken,
     tasks: TaskGroup,
     data_sender: EventSender<DataEvent>,
+    pub(crate) cache: Option<CacheView>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
     subscriptions: DataSubscriptions,
     instrument_update_state: Arc<Mutex<InstrumentUpdateState>>,
@@ -142,6 +144,8 @@ pub struct PolymarketDataClient {
     polybolt_credential: Option<Credential>,
     proxy_url: Option<ProxyUrl>,
     reset_pending: bool,
+    // A reset discards live ticks, so the next bootstrap must not replay the original provider load
+    reload_instruments: bool,
     shutdown_errors: Vec<String>,
 }
 
@@ -194,12 +198,12 @@ impl PolymarketDataClient {
             .with_connect_timeout(config.ws_timeout_secs)
             .with_socket_factory(socket_factory.clone());
         let polybolt_socket_control = Some(socket_factory.control(POLYBOLT_STREAMS_ENDPOINT));
+        let gamma_client = gamma_client.with_http_max_retries(config.gamma_http_max_retries);
         let provider =
             PolymarketInstrumentProvider::new(gamma_client, config.instrument_config.clone())?;
         let configured_fetch_max_concurrency = config.new_market_fetch_max_concurrency;
         let fetch_max_concurrency =
             clamp_new_market_fetch_max_concurrency(configured_fetch_max_concurrency);
-
         if configured_fetch_max_concurrency == 0 {
             log::warn!(
                 "PolymarketDataClientConfig.new_market_fetch_max_concurrency=0 is invalid, clamping to 1"
@@ -209,6 +213,7 @@ impl PolymarketDataClient {
                 "PolymarketDataClientConfig.new_market_fetch_max_concurrency={configured_fetch_max_concurrency} exceeds cap {NEW_MARKET_FETCH_MAX_CONCURRENCY_CAP}, clamping",
             );
         }
+
         config.new_market_fetch_max_concurrency = fetch_max_concurrency;
 
         let polybolt_url = config.reference_prices_url();
@@ -245,9 +250,10 @@ impl PolymarketDataClient {
             cancellation_token,
             tasks,
             data_sender,
+            cache: None,
             instruments,
+            instrument_update_state: subscriptions.instrument_update_state.clone(),
             subscriptions,
-            instrument_update_state: Arc::new(Mutex::new(InstrumentUpdateState::default())),
             resolve_poll_watchlist,
             resolve_watch_apply_mutex,
             pending_resolutions: Arc::new(DashMap::new()),
@@ -272,6 +278,7 @@ impl PolymarketDataClient {
             polybolt_credential,
             proxy_url,
             reset_pending: false,
+            reload_instruments: false,
             shutdown_errors: Vec::new(),
         })
     }
@@ -292,26 +299,6 @@ impl PolymarketDataClient {
     #[must_use]
     pub fn provider(&self) -> &PolymarketInstrumentProvider {
         &self.provider
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clob_public_client(&self) -> &PolymarketClobPublicClient {
-        &self.clob_public_client
-    }
-
-    #[cfg(test)]
-    pub(crate) fn data_api_client(&self) -> &PolymarketDataApiHttpClient {
-        &self.data_api_client
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ws_client(&self) -> &PolymarketMarketConnectionPool {
-        &self.ws_client
-    }
-
-    #[cfg(test)]
-    pub(crate) fn polybolt_feed(&self) -> &PolymarketPolyBoltFeed {
-        &self.polybolt_feed
     }
 
     /// Adds an instrument filter on the underlying provider.
@@ -346,6 +333,7 @@ impl PolymarketDataClient {
     fn ensure_live_subscription_allowed(&self, instrument_id: InstrumentId) -> anyhow::Result<()> {
         let now_ns = self.clock.get_time_ns();
         let loaded = self.instruments.load();
+
         let Some(instrument) = loaded.get(&instrument_id) else {
             return Ok(());
         };
@@ -407,7 +395,6 @@ impl PolymarketDataClient {
         }
 
         let cached = cached.is_some();
-
         if !cached && !self.config.auto_load_missing_instruments {
             anyhow::bail!(
                 "Instrument {instrument_id} not found, and `auto_load_missing_instruments` is disabled"
@@ -472,19 +459,18 @@ impl PolymarketDataClient {
             .subscriptions
             .ws_open_tokens
             .contains(&Ustr::from(token_id.as_str()));
-        let resolve_ctx = self.resolution_context();
-        let book_sync = self.subscriptions.book_sync.clone();
+        let subscriptions = self.subscriptions.clone();
         let snapshot_timeout = Duration::from_secs(self.config.book_snapshot_timeout_secs);
 
         // The sync waits out any subscribe write in flight, so recovery cycles an owned token
         let future = async move {
-            resolve_ctx
-                .sync_ws_subscription(instrument_id, token_id.clone())
+            subscriptions
+                .reconcile(instrument_id, token_id.clone())
                 .await;
 
             if was_open
-                && book_sync.request_snapshot_if_subscribed(
-                    &resolve_ctx.subscriptions.active_delta_subs,
+                && subscriptions.book_sync.request_snapshot_if_subscribed(
+                    &subscriptions.active_delta_subs,
                     instrument_id,
                     Instant::now(),
                 ) == BookSequenceOutcome::Recover
@@ -493,18 +479,14 @@ impl PolymarketDataClient {
                 start_recovery(
                     instrument_id,
                     Some(token_id),
-                    &resolve_ctx.subscriptions.active_delta_subs,
-                    &book_sync,
-                    &resolve_ctx.subscriptions.ws_client,
+                    &subscriptions.active_delta_subs,
+                    &subscriptions.book_sync,
+                    &subscriptions.ws_client,
                     snapshot_timeout,
                     &spawner,
                 );
             } else if !was_open {
-                resolve_ctx.subscriptions.monitor_book_snapshot(
-                    instrument_id,
-                    snapshot_timeout,
-                    &spawner,
-                );
+                subscriptions.monitor_book_snapshot(instrument_id, snapshot_timeout, &spawner);
             }
         };
 
@@ -644,7 +626,6 @@ impl DataClient for PolymarketDataClient {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             self.ensure_live_subscription_allowed(instrument_id)?;
             let cached = self.instruments.load().contains_key(&instrument_id);
-
             if !cached && !self.config.auto_load_missing_instruments {
                 anyhow::bail!(
                     "Instrument {instrument_id} not found, and `auto_load_missing_instruments` is disabled"
@@ -679,7 +660,6 @@ impl DataClient for PolymarketDataClient {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             self.ensure_live_subscription_allowed(instrument_id)?;
             let cached = self.instruments.load().contains_key(&instrument_id);
-
             if !cached && !self.config.auto_load_missing_instruments {
                 anyhow::bail!(
                     "Instrument {instrument_id} not found, and `auto_load_missing_instruments` is disabled"
@@ -707,7 +687,6 @@ impl DataClient for PolymarketDataClient {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             self.ensure_live_subscription_allowed(instrument_id)?;
             let cached = self.instruments.load().contains_key(&instrument_id);
-
             if !cached && !self.config.auto_load_missing_instruments {
                 anyhow::bail!(
                     "Instrument {instrument_id} not found, and `auto_load_missing_instruments` is disabled"
@@ -856,5 +835,28 @@ where
 {
     if let Err(e) = tasks.spawn(future) {
         log::debug!("Skipping Polymarket data task after shutdown began: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    impl PolymarketDataClient {
+        pub(crate) fn clob_public_client(&self) -> &PolymarketClobPublicClient {
+            &self.clob_public_client
+        }
+
+        pub(crate) fn data_api_client(&self) -> &PolymarketDataApiHttpClient {
+            &self.data_api_client
+        }
+
+        pub(crate) fn ws_client(&self) -> &PolymarketMarketConnectionPool {
+            &self.ws_client
+        }
+
+        pub(crate) fn polybolt_feed(&self) -> &PolymarketPolyBoltFeed {
+            &self.polybolt_feed
+        }
     }
 }

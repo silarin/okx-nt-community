@@ -41,12 +41,14 @@
 use std::{
     collections::VecDeque,
     fmt::Debug,
+    future::{Future, poll_fn},
     path::Path,
     pin::pin,
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
@@ -365,10 +367,9 @@ impl SocketClientInner {
     /// to update the reader and writer.
     ///
     /// The reconnect timeout bounds only connection establishment. Once the
-    /// new writer is handed to the writer task the swap runs to completion,
-    /// so buffered messages can never drain into a connection that lost its
-    /// reader to a timeout; the writer task bounds both the old-writer
-    /// shutdown and the buffer drain with its graceful-shutdown timeout.
+    /// writer task takes the replacement, its graceful-shutdown timeout
+    /// bounds the old-writer shutdown and the buffer drain separately.
+    /// Client shutdown can cancel either step.
     async fn reconnect(
         &mut self,
         reconnect_replay: Option<&SocketReconnectReplay>,
@@ -380,7 +381,7 @@ impl SocketClientInner {
             return Ok(ReconnectOutcome::Aborted);
         }
 
-        // Bound only connection establishment; the swap below must run to completion
+        // Keep the replacement reader available during the writer swap
         let (reader, new_writer) = dst::time::timeout(
             self.connect_timeout,
             Self::tls_connect_with_server(
@@ -418,6 +419,10 @@ impl SocketClientInner {
         };
 
         if let Err(e) = self.writer_tx.send_update(command) {
+            if ConnectionMode::from_atomic(&self.connection_mode).is_terminal() {
+                return Ok(ReconnectOutcome::Aborted);
+            }
+
             log::error!("{e}");
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
@@ -426,7 +431,13 @@ impl SocketClientInner {
         }
 
         // Wait for writer to confirm it has drained the buffer
-        match rx.await {
+        let drained = rx.await;
+
+        if ConnectionMode::from_atomic(&self.connection_mode).is_terminal() {
+            return Ok(ReconnectOutcome::Aborted);
+        }
+
+        match drained {
             Ok(true) => log::debug!("Writer confirmed buffer drain success"),
             Ok(false) => {
                 log::warn!("Writer failed to drain buffer, aborting reconnect");
@@ -452,12 +463,7 @@ impl SocketClientInner {
             return Ok(ReconnectOutcome::Aborted);
         }
 
-        self.read_fence.invalidate();
-
-        if !self.read_task.is_finished() {
-            self.read_task.abort();
-            log_task_aborted("read");
-        }
+        self.end_read_session();
 
         // Atomically transition from Reconnect to Active
         // This prevents race condition where disconnect could be requested between check and store
@@ -494,6 +500,24 @@ impl SocketClientInner {
     #[must_use]
     pub(crate) fn is_alive(&self) -> bool {
         !self.read_task.is_finished() && !self.write_task.is_finished()
+    }
+
+    fn end_read_session(&self) {
+        self.read_fence.invalidate();
+
+        if !self.read_task.is_finished() {
+            self.read_task.abort();
+            log_task_aborted("read");
+        }
+    }
+
+    fn abort_heartbeat_task(&self) {
+        if let Some(task) = &self.heartbeat_task
+            && !task.is_finished()
+        {
+            task.abort();
+            log_task_aborted("heartbeat");
+        }
     }
 
     #[must_use]
@@ -537,11 +561,13 @@ impl SocketClientInner {
         R: AsyncRead + Unpin,
     {
         let mut buf = Vec::new();
+        // Leading bytes of `buf` already searched, so a peer that withholds the suffix cannot
+        // force a rescan of the whole buffer on every read.
+        let mut scanned = 0;
         let mut last_data_time = dst::time::Instant::now();
 
         'read: loop {
-            if !ConnectionMode::from_atomic(&connection_state).is_active() || !read_fence.is_valid()
-            {
+            if !read_fence.can_deliver(&connection_state) {
                 if !buf.is_empty() {
                     log::debug!(
                         "Dropping {} buffered bytes after socket session ended",
@@ -568,9 +594,7 @@ impl SocketClientInner {
                     log::trace!("Received <binary> {bytes} bytes");
                     last_data_time = dst::time::Instant::now();
 
-                    if !ConnectionMode::from_atomic(&connection_state).is_active()
-                        || !read_fence.is_valid()
-                    {
+                    if !read_fence.can_deliver(&connection_state) {
                         log::debug!(
                             "Dropping {} buffered bytes after socket session ended",
                             buf.len()
@@ -579,18 +603,9 @@ impl SocketClientInner {
                         break;
                     }
 
-                    while let Some((i, _)) = &buf
-                        .windows(suffix.len())
-                        .enumerate()
-                        .find(|(_, pair)| pair.eq(&suffix))
-                    {
-                        let mut data: Vec<u8> = buf.drain(0..i + suffix.len()).collect();
-                        data.truncate(data.len() - suffix.len());
-
+                    while let Some(data) = take_frame(&mut buf, &mut scanned, &suffix) {
                         if let Some(ref handler) = handler {
-                            if !ConnectionMode::from_atomic(&connection_state).is_active()
-                                || !read_fence.is_valid()
-                            {
+                            if !read_fence.can_deliver(&connection_state) {
                                 log::debug!(
                                     "Dropping {} buffered bytes after socket session ended",
                                     data.len() + buf.len()
@@ -642,6 +657,7 @@ impl SocketClientInner {
         writer: &mut W,
         suffix: &[u8],
         replay: &[Bytes],
+        connection_state: &AtomicU8,
     ) -> bool
     where
         W: AsyncWrite + Unpin,
@@ -654,6 +670,10 @@ impl SocketClientInner {
         log::info!("Sending {initial_buffer_len} buffered messages after reconnection");
 
         while let Some(buffered) = buffer.front() {
+            if ConnectionMode::from_atomic(connection_state).is_terminal() {
+                return true;
+            }
+
             if buffered.replay_key.is_some()
                 && replay.iter().any(|replayed| replayed == &buffered.data)
             {
@@ -691,51 +711,86 @@ impl SocketClientInner {
 
     async fn replace_writer<W>(
         active_writer: &mut W,
-        new_writer: W,
-        replay: Vec<Bytes>,
+        replacement: (W, Vec<Bytes>, tokio::sync::oneshot::Sender<bool>),
         reconnect_buffer: &mut VecDeque<BufferedWrite>,
         suffix: &[u8],
-    ) -> bool
-    where
+        connection_state: &AtomicU8,
+        state_notify: &tokio::sync::Notify,
+    ) where
         W: AsyncWrite + Unpin,
     {
+        let (new_writer, replay, tx) = replacement;
         log::debug!("Received new writer");
-        dst::time::sleep(Duration::from_millis(GRACEFUL_SHUTDOWN_DELAY_MS)).await;
 
-        _ = dst::time::timeout(
-            Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS),
-            active_writer.shutdown(),
-        )
-        .await;
+        let update = async {
+            dst::time::sleep(Duration::from_millis(GRACEFUL_SHUTDOWN_DELAY_MS)).await;
 
-        *active_writer = new_writer;
-        log::debug!("Updated writer");
+            if ConnectionMode::from_atomic(connection_state).is_terminal() {
+                return false;
+            }
 
-        let drain_result =
-            dst::time::timeout(Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS), async {
-                for replay_msg in &replay {
-                    let mut framed = Vec::with_capacity(replay_msg.len() + suffix.len());
-                    framed.extend_from_slice(replay_msg);
-                    framed.extend_from_slice(suffix);
-                    if let Err(e) = active_writer.write_all(&framed).await {
-                        log::warn!("Failed to send reconnect replay: {e}");
-                        return true;
-                    }
-                }
-
-                Self::drain_reconnect_buffer(reconnect_buffer, active_writer, suffix, &replay).await
-            })
+            _ = dst::time::timeout(
+                Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS),
+                active_writer.shutdown(),
+            )
             .await;
 
-        let send_error = drain_result.unwrap_or_else(|_| {
-            log::warn!(
-                "Timed out sending reconnect replay and buffered messages, {} buffered messages remain",
-                reconnect_buffer.len()
-            );
-            true
-        });
+            if ConnectionMode::from_atomic(connection_state).is_terminal() {
+                return false;
+            }
 
-        !send_error
+            *active_writer = new_writer;
+            log::debug!("Updated writer");
+
+            let drain_result =
+                dst::time::timeout(Duration::from_secs(GRACEFUL_SHUTDOWN_TIMEOUT_SECS), async {
+                    for replay_msg in &replay {
+                        if ConnectionMode::from_atomic(connection_state).is_terminal() {
+                            return true;
+                        }
+
+                        let mut framed = Vec::with_capacity(replay_msg.len() + suffix.len());
+                        framed.extend_from_slice(replay_msg);
+                        framed.extend_from_slice(suffix);
+                        if let Err(e) = active_writer.write_all(&framed).await {
+                            log::warn!("Failed to send reconnect replay: {e}");
+                            return true;
+                        }
+                    }
+
+                    Self::drain_reconnect_buffer(
+                        reconnect_buffer,
+                        active_writer,
+                        suffix,
+                        &replay,
+                        connection_state,
+                    )
+                    .await
+                })
+                .await;
+
+            let send_error = drain_result.unwrap_or_else(|_| {
+                log::warn!(
+                    "Timed out sending reconnect replay and buffered messages, {} buffered messages remain",
+                    reconnect_buffer.len()
+                );
+                true
+            });
+
+            !send_error
+        };
+
+        let sent = tokio::select! {
+            biased;
+            () = wait_for_shutdown(connection_state, state_notify) => false,
+            sent = update => sent,
+        };
+
+        if let Err(e) = tx.send(sent)
+            && !ConnectionMode::from_atomic(connection_state).is_terminal()
+        {
+            log::error!("Failed to report drain status to controller: {e:?}");
+        }
     }
 
     fn spawn_write_task<W>(
@@ -759,24 +814,38 @@ impl SocketClientInner {
             let mut reconnect_buffer: VecDeque<BufferedWrite> = VecDeque::new();
             let mut write_buf: Vec<u8> = Vec::new();
 
+            let request_reconnect = || {
+                // CAS: a disconnect landing mid-write must not be overwritten
+                if ConnectionMode::request_reconnect_with_sink(
+                    &connection_state,
+                    state_sink.as_ref(),
+                ) {
+                    log::warn!("Writer triggering reconnect");
+                    state_notify.notify_one();
+                }
+            };
+
             loop {
                 let mode = ConnectionMode::from_atomic(&connection_state);
-
-                if matches!(mode, ConnectionMode::Disconnect | ConnectionMode::Closed) {
+                if mode.is_terminal() {
                     break;
                 }
 
                 if mode.is_active() && !reconnect_buffer.is_empty() {
-                    let drain_result = dst::time::timeout(
-                        Duration::from_secs(WRITE_TIMEOUT_SECS),
-                        Self::drain_reconnect_buffer(
-                            &mut reconnect_buffer,
-                            &mut active_writer,
-                            &suffix,
-                            &[],
-                        ),
-                    )
-                    .await;
+                    let drain_result = tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(&connection_state, &state_notify) => break,
+                        result = dst::time::timeout(
+                            Duration::from_secs(WRITE_TIMEOUT_SECS),
+                            Self::drain_reconnect_buffer(
+                                &mut reconnect_buffer,
+                                &mut active_writer,
+                                &suffix,
+                                &[],
+                                &connection_state,
+                            ),
+                        ) => result,
+                    };
 
                     let send_error = drain_result.unwrap_or_else(|_| {
                         log::warn!(
@@ -786,14 +855,8 @@ impl SocketClientInner {
                         true
                     });
 
-                    if send_error
-                        && ConnectionMode::request_reconnect_with_sink(
-                            &connection_state,
-                            state_sink.as_ref(),
-                        )
-                    {
-                        log::warn!("Writer triggering reconnect");
-                        state_notify.notify_one();
+                    if send_error {
+                        request_reconnect();
                     }
 
                     continue;
@@ -803,125 +866,78 @@ impl SocketClientInner {
                     Ok(Some((msg, permit))) => {
                         // Re-check connection mode after receiving a message
                         let mode = ConnectionMode::from_atomic(&connection_state);
-
-                        if matches!(mode, ConnectionMode::Disconnect | ConnectionMode::Closed) {
+                        if mode.is_terminal() {
                             break;
                         }
 
-                        match msg {
+                        // Writing past a non-empty buffer would reorder commands
+                        let must_buffer = mode.is_reconnect() || !reconnect_buffer.is_empty();
+
+                        let (data, replay_key) = match msg {
                             WriterCommand::Update(new_writer, tx) => {
-                                let sent = Self::replace_writer(
+                                Self::replace_writer(
                                     &mut active_writer,
-                                    new_writer,
-                                    Vec::new(),
+                                    (new_writer, Vec::new(), tx),
                                     &mut reconnect_buffer,
                                     &suffix,
+                                    &connection_state,
+                                    &state_notify,
                                 )
                                 .await;
-
-                                if let Err(e) = tx.send(sent) {
-                                    log::error!(
-                                        "Failed to report drain status to controller: {e:?}"
-                                    );
-                                }
+                                continue;
                             }
                             WriterCommand::UpdateWithReplay(new_writer, replay, tx) => {
-                                let sent = Self::replace_writer(
+                                Self::replace_writer(
                                     &mut active_writer,
-                                    new_writer,
-                                    replay,
+                                    (new_writer, replay, tx),
                                     &mut reconnect_buffer,
                                     &suffix,
+                                    &connection_state,
+                                    &state_notify,
                                 )
                                 .await;
-
-                                if let Err(e) = tx.send(sent) {
-                                    log::error!(
-                                        "Failed to report drain status to controller: {e:?}"
-                                    );
-                                }
+                                continue;
                             }
-                            WriterCommand::Send(data)
-                                if mode.is_reconnect() || !reconnect_buffer.is_empty() =>
-                            {
-                                log::debug!(
-                                    "Buffering message until reconnect drain completes ({} bytes)",
-                                    data.len()
-                                );
-                                Self::buffer_reconnect_write(
-                                    &mut reconnect_buffer,
-                                    data,
-                                    None,
-                                    permit,
-                                );
-                            }
-                            WriterCommand::SendOrReplay { key, data } if mode.is_reconnect() => {
-                                log::debug!(
-                                    "Buffering replayable message while reconnecting ({} bytes)",
-                                    data.len()
-                                );
-                                Self::buffer_reconnect_write(
-                                    &mut reconnect_buffer,
-                                    data,
-                                    Some(key),
-                                    permit,
-                                );
-                            }
-                            command @ (WriterCommand::Send(_)
-                            | WriterCommand::SendOrReplay { .. }) => {
-                                let (msg, replay_key) = match command {
-                                    WriterCommand::Send(data) => (data, None),
-                                    WriterCommand::SendOrReplay { key, data } => (data, Some(key)),
-                                    _ => unreachable!(),
-                                };
+                            WriterCommand::Send(data) => (data, None),
+                            WriterCommand::SendOrReplay { key, data } => (data, Some(key)),
+                        };
 
-                                write_buf.clear();
-                                write_buf.extend_from_slice(&msg);
-                                write_buf.extend_from_slice(&suffix);
+                        if must_buffer {
+                            let kind = if replay_key.is_some() {
+                                "replayable message"
+                            } else {
+                                "message"
+                            };
 
-                                let write_result = dst::time::timeout(
-                                    Duration::from_secs(WRITE_TIMEOUT_SECS),
-                                    active_writer.write_all(&write_buf),
-                                )
-                                .await;
+                            log::debug!(
+                                "Buffering {kind} until reconnect drain completes ({} bytes)",
+                                data.len()
+                            );
+                            Self::buffer_reconnect_write(
+                                &mut reconnect_buffer,
+                                data,
+                                replay_key,
+                                permit,
+                            );
+                            continue;
+                        }
 
-                                let write_failed = match write_result {
-                                    Ok(Ok(())) => false,
-                                    Ok(Err(e)) => {
-                                        if is_connection_drop_io_error(&e) {
-                                            log::warn!("Failed to send message: {e}");
-                                        } else {
-                                            log::error!("Failed to send message: {e}");
-                                        }
+                        let write_failed = Self::write_outbound(
+                            &mut active_writer,
+                            &mut write_buf,
+                            &data,
+                            &suffix,
+                        )
+                        .await;
 
-                                        true
-                                    }
-                                    Err(_) => {
-                                        log::warn!(
-                                            "Timed out sending message after {WRITE_TIMEOUT_SECS}s"
-                                        );
-                                        true
-                                    }
-                                };
-
-                                if write_failed {
-                                    Self::buffer_reconnect_write(
-                                        &mut reconnect_buffer,
-                                        msg,
-                                        replay_key,
-                                        permit,
-                                    );
-
-                                    // CAS: a disconnect landing mid-write must not be overwritten
-                                    if ConnectionMode::request_reconnect_with_sink(
-                                        &connection_state,
-                                        state_sink.as_ref(),
-                                    ) {
-                                        log::warn!("Writer triggering reconnect");
-                                        state_notify.notify_one();
-                                    }
-                                }
-                            }
+                        if write_failed {
+                            Self::buffer_reconnect_write(
+                                &mut reconnect_buffer,
+                                data,
+                                replay_key,
+                                permit,
+                            );
+                            request_reconnect();
                         }
                     }
                     Ok(None) => {
@@ -945,6 +961,43 @@ impl SocketClientInner {
 
             log_task_stopped("write");
         })
+    }
+
+    async fn write_outbound<W>(
+        writer: &mut W,
+        write_buf: &mut Vec<u8>,
+        data: &[u8],
+        suffix: &[u8],
+    ) -> bool
+    where
+        W: AsyncWrite + Unpin,
+    {
+        write_buf.clear();
+        write_buf.extend_from_slice(data);
+        write_buf.extend_from_slice(suffix);
+
+        let write_result = dst::time::timeout(
+            Duration::from_secs(WRITE_TIMEOUT_SECS),
+            writer.write_all(write_buf),
+        )
+        .await;
+
+        match write_result {
+            Ok(Ok(())) => false,
+            Ok(Err(e)) => {
+                if is_connection_drop_io_error(&e) {
+                    log::warn!("Failed to send message: {e}");
+                } else {
+                    log::error!("Failed to send message: {e}");
+                }
+
+                true
+            }
+            Err(_) => {
+                log::warn!("Timed out sending message after {WRITE_TIMEOUT_SECS}s");
+                true
+            }
+        }
     }
 
     fn buffer_reconnect_write(
@@ -977,7 +1030,7 @@ impl SocketClientInner {
             loop {
                 dst::time::sleep(interval).await;
 
-                match ConnectionMode::from_u8(connection_state.load(Ordering::SeqCst)) {
+                match ConnectionMode::from_atomic(&connection_state) {
                     ConnectionMode::Active => {
                         let msg = WriterCommand::Send(message.clone().into());
 
@@ -1000,24 +1053,14 @@ impl SocketClientInner {
 
 impl Drop for SocketClientInner {
     fn drop(&mut self) {
-        self.read_fence.invalidate();
-
-        if !self.read_task.is_finished() {
-            self.read_task.abort();
-            log_task_aborted("read");
-        }
+        self.end_read_session();
 
         if !self.write_task.is_finished() {
             self.write_task.abort();
             log_task_aborted("write");
         }
 
-        if let Some(ref handle) = self.heartbeat_task.take()
-            && !handle.is_finished()
-        {
-            handle.abort();
-            log_task_aborted("heartbeat");
-        }
+        self.abort_heartbeat_task();
     }
 }
 
@@ -1027,10 +1070,10 @@ impl Drop for SocketClientInner {
 /// suffix frames all sent and received messages, and an optional heartbeat task sends its payload
 /// at the configured interval. See [`SocketConfig`] for framing and reconnect policy.
 pub struct SocketClient {
-    pub(crate) controller_task: tokio::task::JoinHandle<()>,
-    pub(crate) connection_mode: Arc<AtomicU8>,
-    pub(crate) state_notify: Arc<tokio::sync::Notify>,
-    pub(crate) connect_timeout: Duration,
+    controller_task: tokio::task::JoinHandle<()>,
+    connection_mode: Arc<AtomicU8>,
+    state_notify: Arc<tokio::sync::Notify>,
+    connect_timeout: Duration,
     pub writer_tx: WriterSender<WriterCommand>,
     state_sink: Option<SocketStateSink>,
     controller_lifecycle: Arc<ControllerLifecycle>,
@@ -1270,7 +1313,7 @@ impl SocketClient {
             return Ok(());
         }
 
-        if matches!(mode, ConnectionMode::Disconnect | ConnectionMode::Closed) {
+        if mode.is_terminal() {
             return Err(SendError::Closed);
         }
 
@@ -1289,7 +1332,7 @@ impl SocketClient {
                     return Ok(());
                 }
 
-                if matches!(mode, ConnectionMode::Disconnect | ConnectionMode::Closed) {
+                if mode.is_terminal() {
                     return Err(());
                 }
 
@@ -1358,18 +1401,11 @@ impl SocketClient {
                         // Delay awaiting graceful shutdown
                         dst::time::sleep(Duration::from_millis(GRACEFUL_SHUTDOWN_DELAY_MS)).await;
 
-                        inner.read_fence.invalidate();
-                        if !inner.read_task.is_finished() {
-                            inner.read_task.abort();
-                            log_task_aborted("read");
-                        }
+                        inner.end_read_session();
+                        inner.abort_heartbeat_task();
 
-                        if let Some(task) = &inner.heartbeat_task
-                            && !task.is_finished()
-                        {
-                            task.abort();
-                            log_task_aborted("heartbeat");
-                        }
+                        // Dropping inner aborts the writer, so let it finish its bounded close
+                        _ = (&mut inner.write_task).await;
                     })
                     .await
                     .is_err()
@@ -1385,20 +1421,8 @@ impl SocketClient {
 
                 if mode.is_closed() {
                     log::debug!("Connection closed");
-
-                    inner.read_fence.invalidate();
-                    if !inner.read_task.is_finished() {
-                        inner.read_task.abort();
-                        log_task_aborted("read");
-                    }
-
-                    if let Some(task) = &inner.heartbeat_task
-                        && !task.is_finished()
-                    {
-                        task.abort();
-                        log_task_aborted("heartbeat");
-                    }
-
+                    inner.end_read_session();
+                    inner.abort_heartbeat_task();
                     state_notify.notify_waiters();
                     break;
                 }
@@ -1462,45 +1486,22 @@ impl SocketClient {
                     };
 
                     let duration = inner.reconnect_throttle.gated_delay(backoff_delay);
-                    if !duration.is_zero() {
-                        log::warn!("Backing off for {}s...", duration.as_secs_f64());
-
-                        if !wait_reconnect_delay(
-                            duration,
-                            connection_mode.as_ref(),
-                            state_notify.as_ref(),
-                        )
-                        .await
-                        {
-                            log::debug!("Backoff interrupted by terminal state");
-                            continue;
-                        }
+                    if !wait_backoff(duration, &connection_mode, &state_notify).await {
+                        continue;
                     }
 
                     inner.reconnect_attempt_count += 1;
                     inner.reconnect_throttle.record_attempt();
 
-                    // Race reconnect against disconnect notification
                     let reconnect_result = tokio::select! {
                         biased;
                         result = inner.reconnect(reconnect_replay.as_ref()) => Some(result),
-                        () = async {
-                            loop {
-                                // Enable before the check so a disconnect notify between iterations is not missed
-                                let mut notified = pin!(state_notify.notified());
-                                notified.as_mut().enable();
-
-                                if ConnectionMode::from_atomic(&connection_mode).is_disconnect() {
-                                    break;
-                                }
-                                notified.await;
-                            }
-                        } => None,
+                        () = wait_for_shutdown(&connection_mode, &state_notify) => None,
                     };
 
                     match reconnect_result {
                         None => {
-                            log::debug!("Reconnect interrupted by disconnect");
+                            log::debug!("Reconnect interrupted by terminal state");
                         }
                         Some(Ok(ReconnectOutcome::Reconnected)) => {
                             log::debug!("Reconnected successfully");
@@ -1532,19 +1533,7 @@ impl SocketClient {
                                 inner.reconnect_attempt_count
                             );
 
-                            if !duration.is_zero() {
-                                log::warn!("Backing off for {}s...", duration.as_secs_f64());
-
-                                if !wait_reconnect_delay(
-                                    duration,
-                                    connection_mode.as_ref(),
-                                    state_notify.as_ref(),
-                                )
-                                .await
-                                {
-                                    log::debug!("Backoff interrupted by terminal state");
-                                }
-                            }
+                            _ = wait_backoff(duration, &connection_mode, &state_notify).await;
                         }
                     }
                 }
@@ -1555,14 +1544,77 @@ impl SocketClient {
     }
 }
 
-// Dropping cancels background work without reporting a terminal socket state transition.
+// Drop closes the shared state without invoking the socket state callback
 impl Drop for SocketClient {
     fn drop(&mut self) {
         let controller_running = !self.controller_task.is_finished();
+        self.connection_mode
+            .store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
         self.controller_lifecycle.close_and_abort();
+        self.state_notify.notify_waiters();
 
         if controller_running {
             log_task_aborted("controller");
+        }
+    }
+}
+
+// Removes the next suffix-terminated frame from `buf` and returns it without the suffix
+fn take_frame(buf: &mut Vec<u8>, scanned: &mut usize, suffix: &[u8]) -> Option<Vec<u8>> {
+    let Some(i) = buf[*scanned..]
+        .windows(suffix.len())
+        .position(|window| window == suffix)
+    else {
+        // A suffix can still complete across the last `suffix.len() - 1` bytes
+        *scanned = buf.len().saturating_sub(suffix.len() - 1);
+        return None;
+    };
+
+    let end = *scanned + i + suffix.len();
+    let mut data: Vec<u8> = buf.drain(0..end).collect();
+    data.truncate(data.len() - suffix.len());
+    *scanned = 0;
+    Some(data)
+}
+
+// Returns `false` when a terminal state interrupts the backoff
+async fn wait_backoff(
+    duration: Duration,
+    connection_mode: &AtomicU8,
+    state_notify: &tokio::sync::Notify,
+) -> bool {
+    if duration.is_zero() {
+        return true;
+    }
+
+    log::warn!("Backing off for {}s...", duration.as_secs_f64());
+
+    if !wait_reconnect_delay(duration, connection_mode, state_notify).await {
+        log::debug!("Backoff interrupted by terminal state");
+        return false;
+    }
+
+    true
+}
+
+async fn wait_for_shutdown(connection_state: &AtomicU8, state_notify: &tokio::sync::Notify) {
+    loop {
+        // Register before checking to avoid missing a terminal state notification
+        let mut notified = pin!(state_notify.notified());
+        notified.as_mut().enable();
+
+        // A pending write can wake before shutdown notifies waiters
+        let shutting_down = poll_fn(|cx| {
+            if ConnectionMode::from_atomic(connection_state).is_terminal() {
+                Poll::Ready(true)
+            } else {
+                notified.as_mut().poll(cx).map(|()| false)
+            }
+        })
+        .await;
+
+        if shutting_down {
+            return;
         }
     }
 }
@@ -1894,7 +1946,7 @@ mod tests {
         let (port, listener) = bind_test_server().await;
         let server_task = task::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 1024];
+            let mut buf = [0_u8; 1024];
             let _ = socket.try_read(&mut buf);
 
             loop {
@@ -1927,6 +1979,54 @@ mod tests {
             .unwrap();
 
         client.close().await;
+        assert!(client.is_closed());
+        server_task.abort();
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_controller_exits_when_mode_is_set_closed() {
+        let (port, listener) = bind_test_server().await;
+        let server_task = task::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            run_echo_server(socket).await;
+        });
+
+        let config = SocketConfig {
+            url: format!("127.0.0.1:{port}"),
+            mode: Mode::Plain,
+            suffix: b"\r\n".to_vec(),
+            message_handler: None,
+            heartbeat: None,
+            connect_timeout_ms: None,
+            reconnect_delay_initial_ms: None,
+            reconnect_backoff_factor: None,
+            reconnect_delay_max_ms: None,
+            reconnect_jitter_ms: None,
+            reconnect_max_attempts: None,
+            connection_max_retries: None,
+            heartbeat_timeout_secs: None,
+            writer_capacity: None,
+            certs_dir: None,
+        };
+
+        let client = SocketClient::builder()
+            .config(config)
+            .connect()
+            .await
+            .unwrap();
+
+        client
+            .connection_mode
+            .store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
+        client.state_notify.notify_waiters();
+
+        // Only the controller's CLOSED branch ends the task without changing the mode
+        wait_until_async(
+            || async { client.controller_task.is_finished() },
+            Duration::from_secs(5),
+        )
+        .await;
         assert!(client.is_closed());
         server_task.abort();
     }
@@ -2273,6 +2373,51 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(*states.lock(), Vec::new());
     }
+
+    #[rstest]
+    #[case::zero_delay(ConnectionMode::Reconnect, 0, true, 0, vec![])]
+    #[case::completed(
+        ConnectionMode::Reconnect,
+        50,
+        true,
+        50,
+        vec![(Level::Warn, "Backing off for 0.05s...".to_string())],
+    )]
+    #[case::interrupted(
+        ConnectionMode::Disconnect,
+        50,
+        false,
+        0,
+        vec![
+            (Level::Warn, "Backing off for 0.05s...".to_string()),
+            (Level::Debug, "Backoff interrupted by terminal state".to_string()),
+        ],
+    )]
+    #[tokio::test(start_paused = true)]
+    async fn test_wait_backoff_reports_interruption(
+        #[case] mode: ConnectionMode,
+        #[case] delay_ms: u64,
+        #[case] expected_result: bool,
+        #[case] expected_waited_ms: u64,
+        #[case] expected_logs: Vec<(Level, String)>,
+    ) {
+        let connection_mode = AtomicU8::new(mode.as_u8());
+        let state_notify = tokio::sync::Notify::new();
+        let capture = capture_logs_for(&["nautilus_network::socket::client"]).await;
+        let start = tokio::time::Instant::now();
+
+        let result = wait_backoff(
+            Duration::from_millis(delay_ms),
+            &connection_mode,
+            &state_notify,
+        )
+        .await;
+        let waited = start.elapsed();
+
+        assert_eq!(result, expected_result);
+        assert_eq!(waited, Duration::from_millis(expected_waited_ms));
+        assert_eq!(capture.messages(), expected_logs);
+    }
 }
 
 #[cfg(test)]
@@ -2288,11 +2433,16 @@ mod rust_tests {
         task::{Context, Poll, Waker},
     };
 
+    #[cfg(target_os = "linux")]
+    use log::Level;
     use nautilus_common::testing::wait_until_async;
     use parking_lot::{Condvar, Mutex};
     use rstest::rstest;
     use tokio::{
-        io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
+        io::{
+            AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+            DuplexStream, ReadBuf,
+        },
         net::TcpListener,
         sync::oneshot,
         task::{self, yield_now},
@@ -2300,6 +2450,8 @@ mod rust_tests {
     };
 
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::logging::tests::capture_logs_for;
     use crate::{SocketState, socket::SocketHeartbeat};
 
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2561,6 +2713,25 @@ mod rust_tests {
         }
     }
 
+    /// Yields one scripted chunk per read, then end of stream.
+    struct ChunkReader {
+        chunks: VecDeque<&'static [u8]>,
+    }
+
+    impl AsyncRead for ChunkReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if let Some(chunk) = self.chunks.pop_front() {
+                buf.put_slice(chunk);
+            }
+
+            Poll::Ready(Ok(()))
+        }
+    }
+
     struct LimitProbeReader {
         remaining: usize,
         read_after_limit: Arc<AtomicBool>,
@@ -2660,6 +2831,40 @@ mod rust_tests {
         }
 
         fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct SlowShutdownWriter {
+        delay: Duration,
+        pending_shutdown: Option<Pin<Box<tokio::time::Sleep>>>,
+        shutdowns: Arc<AtomicUsize>,
+    }
+
+    impl AsyncWrite for SlowShutdownWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let delay = self.delay;
+            let pending_shutdown = self
+                .pending_shutdown
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(delay)));
+            std::task::ready!(pending_shutdown.as_mut().poll(cx));
+            self.pending_shutdown = None;
+            self.shutdowns.fetch_add(1, Ordering::SeqCst);
             Poll::Ready(Ok(()))
         }
     }
@@ -2792,6 +2997,117 @@ mod rust_tests {
                 .is_err(),
             "closed request should not notify controller",
         );
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_drop_cancels_writer_update_while_controller_abort_is_deferred() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut inner = SocketClientInner::connect_url(reconnect_test_config(port), None)
+            .await
+            .unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+
+        let (writer_tx, mut writer_rx) = writer::channel(1);
+        let _original_writer = std::mem::replace(&mut inner.writer_tx, writer_tx.clone());
+        let connection_mode = Arc::clone(&inner.connection_mode);
+        let state_notify = Arc::clone(&inner.state_notify);
+        let controller_notify = Arc::new(tokio::sync::Notify::new());
+        let controller_lifecycle = Arc::new(ControllerLifecycle::new());
+        let controller_task = SocketClient::spawn_controller_task(
+            inner,
+            Arc::clone(&connection_mode),
+            Arc::clone(&state_notify),
+            Arc::clone(&controller_lifecycle),
+            Arc::clone(&controller_notify),
+            None,
+            None,
+        );
+        let abort = controller_task.abort_handle();
+        controller_lifecycle.set_abort(move || abort.abort());
+
+        let client = SocketClient {
+            controller_task,
+            connection_mode,
+            state_notify,
+            connect_timeout: TEST_TIMEOUT,
+            writer_tx,
+            controller_lifecycle: Arc::clone(&controller_lifecycle),
+            controller_notify,
+            state_sink: None,
+        };
+
+        let request = controller_lifecycle.enter_request().unwrap();
+        assert!(client.request_reconnect());
+
+        let (WriterCommand::Update(_replacement, mut acknowledge), _permit) =
+            tokio::time::timeout(TEST_TIMEOUT, writer_rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("Expected a reconnect writer update");
+        };
+
+        drop(client);
+
+        tokio::time::timeout(TEST_TIMEOUT, acknowledge.closed())
+            .await
+            .expect("Drop did not cancel the pending writer update");
+        drop(request);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_controller_disconnect_waits_for_writer_shutdown() {
+        type TestWriter = Pin<Box<dyn AsyncWrite + Send>>;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut inner = SocketClientInner::connect_url(reconnect_test_config(port), None)
+            .await
+            .unwrap();
+        let (_peer, _) = listener.accept().await.unwrap();
+        tokio::time::pause();
+
+        let shutdowns = Arc::new(AtomicUsize::new(0));
+
+        let writer: TestWriter = Box::pin(SlowShutdownWriter {
+            // Outlasts the controller's shutdown delay but fits its shutdown timeout
+            delay: Duration::from_secs(1),
+            pending_shutdown: None,
+            shutdowns: Arc::clone(&shutdowns),
+        });
+
+        let (_writer_tx, writer_rx) =
+            writer::channel::<WriterCommand<TestWriter>>(DEFAULT_WRITER_CAPACITY);
+        let write_task = SocketClientInner::spawn_write_task(
+            Arc::clone(&inner.connection_mode),
+            Arc::clone(&inner.state_notify),
+            writer,
+            writer_rx,
+            b"\r\n".to_vec(),
+            None,
+        );
+        std::mem::replace(&mut inner.write_task, write_task).abort();
+        let connection_mode = Arc::clone(&inner.connection_mode);
+        let state_notify = Arc::clone(&inner.state_notify);
+        let controller_task = SocketClient::spawn_controller_task(
+            inner,
+            Arc::clone(&connection_mode),
+            Arc::clone(&state_notify),
+            Arc::new(ControllerLifecycle::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+            None,
+        );
+
+        assert!(ConnectionMode::request_disconnect(&connection_mode));
+        state_notify.notify_waiters();
+        controller_task.await.unwrap();
+
+        assert_eq!(shutdowns.load(Ordering::SeqCst), 1);
     }
 
     #[rstest]
@@ -3059,9 +3375,14 @@ mod rust_tests {
             .unwrap();
         accepted_rx.await.unwrap();
 
+        let connection_mode = Arc::clone(&client.connection_mode);
         drop(client);
         sleep(Duration::from_millis(25)).await;
 
+        assert_eq!(
+            ConnectionMode::from_atomic(&connection_mode),
+            ConnectionMode::Closed
+        );
         assert_eq!(*states.lock(), vec![SocketState::Connected]);
         server.abort();
     }
@@ -3262,12 +3583,48 @@ mod rust_tests {
     }
 
     #[tokio::test]
-    async fn test_read_loop_closes_when_unframed_buffer_exceeds_limit() {
+    async fn test_read_loop_frames_suffix_split_across_reads() {
+        let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8()));
+        let received = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let received_clone = Arc::clone(&received);
+        let handler: TcpMessageHandler =
+            Arc::new(move |data| received_clone.lock().push(data.to_vec()));
+
+        // The suffix straddles two reads twice: after `first` and for the final empty frame
+        let reader = ChunkReader {
+            chunks: VecDeque::from([&b"fir"[..], b"st\r", b"\nsecond\r\n\r", b"\n"]),
+        };
+
+        SocketClientInner::run_read_loop(
+            connection_state,
+            ReadSessionFence::new(),
+            reader,
+            Some(handler),
+            b"\r\n".to_vec(),
+            None,
+            Duration::from_secs(1),
+        )
+        .await;
+
+        assert_eq!(
+            received.lock().as_slice(),
+            &[b"first".to_vec(), b"second".to_vec(), Vec::new()]
+        );
+    }
+
+    #[rstest]
+    #[case::at_limit(MAX_READ_BUFFER_BYTES, true)]
+    #[case::over_limit(MAX_READ_BUFFER_BYTES + 1, false)]
+    #[tokio::test]
+    async fn test_read_loop_closes_when_unframed_buffer_exceeds_limit(
+        #[case] unframed_bytes: usize,
+        #[case] reads_past_limit: bool,
+    ) {
         let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8()));
         let read_after_limit = Arc::new(AtomicBool::new(false));
 
         let reader = LimitProbeReader {
-            remaining: MAX_READ_BUFFER_BYTES + 1,
+            remaining: unframed_bytes,
             read_after_limit: Arc::clone(&read_after_limit),
         };
 
@@ -3282,7 +3639,7 @@ mod rust_tests {
         )
         .await;
 
-        assert!(!read_after_limit.load(Ordering::SeqCst));
+        assert_eq!(read_after_limit.load(Ordering::SeqCst), reads_past_limit);
     }
 
     #[rstest]
@@ -3394,7 +3751,53 @@ mod rust_tests {
 
     #[rstest]
     #[tokio::test(start_paused = true)]
-    async fn test_send_after_writer_update_drains_when_reconnect_completes() {
+    async fn test_shutdown_keeps_original_writer_during_swap_delay() {
+        let connection_state = AtomicU8::new(ConnectionMode::Reconnect.as_u8());
+        let state_notify = tokio::sync::Notify::new();
+        let (mut active_writer, mut original_peer) = tokio::io::duplex(16);
+        let (replacement, _replacement_peer) = tokio::io::duplex(16);
+        let mut reconnect_buffer = VecDeque::new();
+        let (acknowledge, acknowledgment) = oneshot::channel();
+
+        {
+            let update = SocketClientInner::replace_writer(
+                &mut active_writer,
+                (replacement, Vec::new(), acknowledge),
+                &mut reconnect_buffer,
+                b"\r\n",
+                &connection_state,
+                &state_notify,
+            );
+            tokio::pin!(update);
+            assert!(futures_util::poll!(&mut update).is_pending());
+            assert!(ConnectionMode::request_disconnect(&connection_state));
+            update.await;
+        }
+
+        assert!(!acknowledgment.await.unwrap());
+        active_writer.write_all(b"original").await.unwrap();
+        let mut received = [0; 8];
+        original_peer.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"original");
+    }
+
+    #[rstest]
+    #[case::before_swap(&["authentication"], false, false, b"")]
+    #[case::during_replay(&["authentication"], true, false, b"a")]
+    #[case::replay_before_shutdown_notification(
+        &["authentication", "subscription"],
+        true,
+        true,
+        b"a"
+    )]
+    #[case::buffered_write_before_shutdown_notification(&[], true, true, b"f")]
+    #[tokio::test(start_paused = true)]
+    async fn test_shutdown_cancels_writer_update(
+        #[case] replay: &[&'static str],
+        #[case] wait_for_write: bool,
+        #[case] keep_acknowledgment: bool,
+        #[case] expected: &[u8],
+    ) {
         type TestWriter = Pin<Box<dyn AsyncWrite + Send>>;
 
         let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Reconnect.as_u8()));
@@ -3404,8 +3807,7 @@ mod rust_tests {
             bytes: Arc::new(Mutex::new(Vec::new())),
         });
 
-        let (writer_tx, writer_rx) =
-            writer::channel::<WriterCommand<TestWriter>>(DEFAULT_WRITER_CAPACITY);
+        let (writer_tx, writer_rx) = writer::channel::<WriterCommand<TestWriter>>(2);
         let write_task = SocketClientInner::spawn_write_task(
             Arc::clone(&connection_state),
             Arc::clone(&state_notify),
@@ -3415,41 +3817,224 @@ mod rust_tests {
             None,
         );
 
-        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let (stream, mut peer) = tokio::io::duplex(1);
+        let (pending_tx, pending_rx) = oneshot::channel();
 
-        let new_writer: TestWriter = Box::pin(RecordingWriter {
-            bytes: Arc::clone(&recorded),
+        let replacement: TestWriter = Box::pin(BackpressuredWriter {
+            stream,
+            pending_tx: Some(pending_tx),
         });
 
+        writer_tx
+            .send(WriterCommand::Send(Bytes::from_static(b"first")))
+            .unwrap();
+        writer_tx
+            .send(WriterCommand::Send(Bytes::from_static(b"second")))
+            .unwrap();
+        let (acknowledge, acknowledgment) = oneshot::channel();
+        let command = if replay.is_empty() {
+            WriterCommand::Update(replacement, acknowledge)
+        } else {
+            WriterCommand::UpdateWithReplay(
+                replacement,
+                replay
+                    .iter()
+                    .map(|msg| Bytes::from_static(msg.as_bytes()))
+                    .collect(),
+                acknowledge,
+            )
+        };
+
+        writer_tx.send_update(command).unwrap();
+
+        if wait_for_write {
+            pending_rx.await.unwrap();
+        } else {
+            // Paused time advances once the writer enters the swap delay
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        assert!(ConnectionMode::request_disconnect(&connection_state));
+
+        // Withhold the notification to exercise the gap after the mode store
+        if !keep_acknowledgment {
+            state_notify.notify_waiters();
+        }
+
+        let acknowledgment = keep_acknowledgment.then_some(acknowledgment);
+
+        let mut received = Vec::new();
+        tokio::time::timeout(
+            Duration::from_millis(GRACEFUL_SHUTDOWN_DELAY_MS / 2),
+            async {
+                let (read, exit) = tokio::join!(peer.read_to_end(&mut received), write_task);
+                read.unwrap();
+                exit.unwrap();
+            },
+        )
+        .await
+        .expect("Shutdown did not cancel the writer update");
+
+        if let Some(acknowledgment) = acknowledgment {
+            assert!(!acknowledgment.await.unwrap());
+        }
+
+        assert_eq!(received, expected);
+    }
+
+    #[rstest]
+    #[case::active(false, b"authentication\r\nnext\r\n")]
+    #[case::shutdown_after_acknowledgment_is_dropped(true, b"a")]
+    #[tokio::test(start_paused = true)]
+    async fn test_writer_update_after_acknowledgment_is_dropped(
+        #[case] shutdown: bool,
+        #[case] expected: &[u8],
+    ) {
+        let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8()));
+        let state_notify = Arc::new(tokio::sync::Notify::new());
+        let (original, _original_peer) = tokio::io::duplex(1);
+        let (writer_tx, writer_rx) = writer::channel(2);
+
+        let write_task = SocketClientInner::spawn_write_task(
+            Arc::clone(&connection_state),
+            Arc::clone(&state_notify),
+            BackpressuredWriter {
+                stream: original,
+                pending_tx: None,
+            },
+            writer_rx,
+            b"\r\n".to_vec(),
+            None,
+        );
+
+        let (stream, peer) = tokio::io::duplex(1);
+        let (pending_tx, pending_rx) = oneshot::channel();
+        let (acknowledge, acknowledgment) = oneshot::channel();
+        writer_tx
+            .send(WriterCommand::UpdateWithReplay(
+                BackpressuredWriter {
+                    stream,
+                    pending_tx: Some(pending_tx),
+                },
+                vec![Bytes::from_static(b"authentication")],
+                acknowledge,
+            ))
+            .unwrap();
+
+        pending_rx.await.unwrap();
+        drop(acknowledgment);
+
+        if shutdown {
+            // Let the backpressured writer observe acknowledgment loss before shutdown
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(ConnectionMode::request_disconnect(&connection_state));
+            state_notify.notify_waiters();
+        } else {
+            writer_tx
+                .send(WriterCommand::Send(Bytes::from_static(b"next")))
+                .unwrap();
+        }
+
+        let mut peer = BufReader::new(peer);
+        let mut received = Vec::new();
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            if shutdown {
+                peer.read_to_end(&mut received).await.unwrap();
+            } else {
+                peer.read_until(b'\n', &mut received).await.unwrap();
+                peer.read_until(b'\n', &mut received).await.unwrap();
+            }
+        })
+        .await
+        .expect("Writer did not finish both frames");
+
+        connection_state.store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
+        drop(writer_tx);
+        write_task.await.unwrap();
+
+        assert_eq!(received, expected);
+    }
+
+    #[rstest]
+    #[case::active(false, b"late\r\nnew\r\n")]
+    #[case::shutdown(true, b"l")]
+    #[tokio::test(start_paused = true)]
+    async fn test_send_after_writer_update_drains_when_reconnect_completes(
+        #[case] shutdown: bool,
+        #[case] expected: &[u8],
+    ) {
+        let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Reconnect.as_u8()));
+        let state_notify = Arc::new(tokio::sync::Notify::new());
+        let (original, _original_peer) = tokio::io::duplex(1);
+        let (writer_tx, writer_rx) = writer::channel(2);
+
+        let write_task = SocketClientInner::spawn_write_task(
+            Arc::clone(&connection_state),
+            Arc::clone(&state_notify),
+            BackpressuredWriter {
+                stream: original,
+                pending_tx: None,
+            },
+            writer_rx,
+            b"\r\n".to_vec(),
+            None,
+        );
+
+        let (stream, mut peer) = tokio::io::duplex(1);
+        let (pending_tx, pending_rx) = oneshot::channel();
         let (update_tx, update_rx) = oneshot::channel();
         writer_tx
-            .send(WriterCommand::Update(new_writer, update_tx))
+            .send(WriterCommand::Update(
+                BackpressuredWriter {
+                    stream,
+                    pending_tx: Some(pending_tx),
+                },
+                update_tx,
+            ))
             .unwrap();
         assert!(update_rx.await.unwrap());
 
         writer_tx
             .send(WriterCommand::Send(Bytes::from_static(b"late")))
             .unwrap();
-        yield_now().await;
+        // Paused time advances after the writer buffers the late send
+        tokio::time::sleep(Duration::from_millis(1)).await;
 
         connection_state.store(ConnectionMode::Active.as_u8(), Ordering::SeqCst);
         state_notify.notify_waiters();
-        writer_tx
-            .send(WriterCommand::Send(Bytes::from_static(b"new")))
+        tokio::time::timeout(TEST_TIMEOUT, pending_rx)
+            .await
+            .unwrap()
             .unwrap();
-        tokio::time::advance(Duration::from_millis(
-            CONNECTION_STATE_CHECK_INTERVAL_MS * 2,
-        ))
-        .await;
-        yield_now().await;
 
-        let actual = recorded.lock().clone();
+        let mut received = Vec::new();
+
+        if shutdown {
+            assert!(ConnectionMode::request_reconnect(&connection_state));
+            assert!(ConnectionMode::request_disconnect(&connection_state));
+        } else {
+            writer_tx
+                .send(WriterCommand::Send(Bytes::from_static(b"new")))
+                .unwrap();
+        }
+
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            if shutdown {
+                peer.read_to_end(&mut received).await.unwrap();
+            } else {
+                received.resize(expected.len(), 0);
+                peer.read_exact(&mut received).await.unwrap();
+            }
+        })
+        .await
+        .expect("Writer did not finish the late drain");
+
         connection_state.store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
         state_notify.notify_waiters();
         drop(writer_tx);
         write_task.await.unwrap();
 
-        assert_eq!(actual, b"late\r\nnew\r\n");
+        assert_eq!(received, expected);
     }
 
     #[rstest]
@@ -3522,6 +4107,209 @@ mod rust_tests {
         state_notify.notify_waiters();
         drop(writer_tx);
         write_task.await.unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest]
+    #[tokio::test]
+    async fn test_active_write_failure_buffers_and_requests_reconnect() {
+        type TestWriter = Pin<Box<dyn AsyncWrite + Send>>;
+
+        let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Active.as_u8()));
+        let state_notify = Arc::new(tokio::sync::Notify::new());
+        let states = Arc::new(Mutex::new(Vec::new()));
+        let states_callback = Arc::clone(&states);
+        let sink = SocketStateSink::new(move |state| {
+            states_callback.lock().push(state);
+        });
+
+        let capture = capture_logs_for(&["nautilus_network::socket::client"]).await;
+        let (writer_tx, writer_rx) =
+            writer::channel::<WriterCommand<TestWriter>>(DEFAULT_WRITER_CAPACITY);
+        let failing_writer: TestWriter = Box::pin(FailingWriter);
+        let write_task = SocketClientInner::spawn_write_task(
+            Arc::clone(&connection_state),
+            Arc::clone(&state_notify),
+            failing_writer,
+            writer_rx,
+            b"\r\n".to_vec(),
+            Some(sink),
+        );
+
+        writer_tx
+            .send(WriterCommand::Send(Bytes::from_static(b"direct")))
+            .unwrap();
+
+        let warnings = || {
+            capture
+                .messages()
+                .into_iter()
+                .filter(|(level, _)| *level <= Level::Warn)
+                .collect::<Vec<_>>()
+        };
+
+        wait_until_async(|| async { warnings().len() == 2 }, TEST_TIMEOUT).await;
+        let mode = ConnectionMode::from_atomic(&connection_state);
+
+        // The failed message stays buffered and replays on the replacement writer
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+
+        let replacement: TestWriter = Box::pin(RecordingWriter {
+            bytes: Arc::clone(&recorded),
+        });
+
+        let (update_tx, update_rx) = oneshot::channel();
+        writer_tx
+            .send(WriterCommand::Update(replacement, update_tx))
+            .unwrap();
+        assert!(update_rx.await.unwrap());
+
+        connection_state.store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
+        state_notify.notify_waiters();
+        drop(writer_tx);
+        write_task.await.unwrap();
+
+        assert_eq!(mode, ConnectionMode::Reconnect);
+        assert_eq!(*states.lock(), vec![SocketState::Disconnected]);
+        assert_eq!(recorded.lock().as_slice(), b"direct\r\n");
+        assert_eq!(
+            warnings(),
+            vec![
+                (
+                    Level::Warn,
+                    "Failed to send message: test writer failure".to_string(),
+                ),
+                (Level::Warn, "Writer triggering reconnect".to_string()),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest]
+    #[tokio::test]
+    async fn test_reconnect_buffering_logs_command_kind() {
+        type TestWriter = Pin<Box<dyn AsyncWrite + Send>>;
+
+        let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Reconnect.as_u8()));
+        let state_notify = Arc::new(tokio::sync::Notify::new());
+
+        let initial_writer: TestWriter = Box::pin(RecordingWriter {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+        });
+
+        let capture = capture_logs_for(&["nautilus_network::socket::client"]).await;
+        let (writer_tx, writer_rx) =
+            writer::channel::<WriterCommand<TestWriter>>(DEFAULT_WRITER_CAPACITY);
+        let write_task = SocketClientInner::spawn_write_task(
+            Arc::clone(&connection_state),
+            Arc::clone(&state_notify),
+            initial_writer,
+            writer_rx,
+            b"\r\n".to_vec(),
+            None,
+        );
+
+        writer_tx
+            .send(WriterCommand::Send(Bytes::from_static(b"plain")))
+            .unwrap();
+        writer_tx
+            .send(WriterCommand::SendOrReplay {
+                key: 7,
+                data: Bytes::from_static(b"replay"),
+            })
+            .unwrap();
+
+        // The writer handles commands in order, so the acknowledged update follows both buffers
+        let new_writer: TestWriter = Box::pin(RecordingWriter {
+            bytes: Arc::new(Mutex::new(Vec::new())),
+        });
+
+        let (update_tx, update_rx) = oneshot::channel();
+        writer_tx
+            .send(WriterCommand::Update(new_writer, update_tx))
+            .unwrap();
+        assert!(update_rx.await.unwrap());
+        let buffering: Vec<_> = capture
+            .messages()
+            .into_iter()
+            .filter(|(_, message)| message.starts_with("Buffering"))
+            .collect();
+
+        connection_state.store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
+        state_notify.notify_waiters();
+        drop(writer_tx);
+        write_task.await.unwrap();
+
+        assert_eq!(
+            buffering,
+            vec![
+                (
+                    Level::Debug,
+                    "Buffering message until reconnect drain completes (5 bytes)".to_string(),
+                ),
+                (
+                    Level::Debug,
+                    "Buffering replayable message until reconnect drain completes (6 bytes)"
+                        .to_string(),
+                ),
+            ]
+        );
+    }
+
+    #[rstest]
+    #[tokio::test(start_paused = true)]
+    async fn test_send_or_replay_after_reconnect_supersedes_buffered_command() {
+        type TestWriter = Pin<Box<dyn AsyncWrite + Send>>;
+
+        let connection_state = Arc::new(AtomicU8::new(ConnectionMode::Reconnect.as_u8()));
+        let state_notify = Arc::new(tokio::sync::Notify::new());
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+
+        let writer: TestWriter = Box::pin(RecordingWriter {
+            bytes: Arc::clone(&recorded),
+        });
+
+        let (writer_tx, writer_rx) =
+            writer::channel::<WriterCommand<TestWriter>>(DEFAULT_WRITER_CAPACITY);
+        let write_task = SocketClientInner::spawn_write_task(
+            Arc::clone(&connection_state),
+            Arc::clone(&state_notify),
+            writer,
+            writer_rx,
+            b"\r\n".to_vec(),
+            None,
+        );
+
+        writer_tx
+            .send(WriterCommand::SendOrReplay {
+                key: 1,
+                data: Bytes::from_static(b"subscription-old"),
+            })
+            .unwrap();
+
+        yield_now().await;
+
+        connection_state.store(ConnectionMode::Active.as_u8(), Ordering::SeqCst);
+        writer_tx
+            .send(WriterCommand::SendOrReplay {
+                key: 1,
+                data: Bytes::from_static(b"subscription-new"),
+            })
+            .unwrap();
+
+        tokio::time::advance(Duration::from_millis(
+            CONNECTION_STATE_CHECK_INTERVAL_MS * 2,
+        ))
+        .await;
+        yield_now().await;
+
+        let actual = recorded.lock().clone();
+        connection_state.store(ConnectionMode::Closed.as_u8(), Ordering::SeqCst);
+        state_notify.notify_waiters();
+        drop(writer_tx);
+        write_task.await.unwrap();
+
+        assert_eq!(actual, b"subscription-new\r\n");
     }
 
     #[rstest]
@@ -4005,7 +4793,7 @@ mod rust_tests {
         let port = listener.local_addr().unwrap().port();
         let server = task::spawn(async move {
             if let Ok((mut sock, _)) = listener.accept().await {
-                let mut buf = vec![0u8; 1024];
+                let mut buf = vec![0_u8; 1024];
                 if let Ok(n) = sock.read(&mut buf).await {
                     // Echo back
                     let _ = sock.write_all(&buf[..n]).await;
@@ -4067,7 +4855,7 @@ mod rust_tests {
             // Second connection - accept and keep alive
             if let Ok((mut sock, _)) = listener.accept().await {
                 // Echo messages
-                let mut buf = vec![0u8; 1024];
+                let mut buf = vec![0_u8; 1024];
                 while let Ok(n) = sock.read(&mut buf).await {
                     if n == 0 {
                         break;

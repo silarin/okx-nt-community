@@ -16,6 +16,7 @@
 //! Live market data client implementation for the Binance Spot adapter.
 
 use std::{
+    num::NonZeroUsize,
     str::FromStr,
     sync::{
         Arc,
@@ -24,7 +25,7 @@ use std::{
     time::Duration,
 };
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use anyhow::Context;
 use futures_util::{StreamExt, pin_mut};
 use nautilus_common::{
@@ -36,10 +37,11 @@ use nautilus_common::{
             BarsResponse, BookResponse, CustomDataResponse, DataResponse, InstrumentResponse,
             InstrumentsResponse, RequestBars, RequestBookSnapshot, RequestCustomData,
             RequestInstrument, RequestInstruments, RequestTrades, SubscribeBars,
-            SubscribeBookDeltas, SubscribeCustomData, SubscribeInstrument, SubscribeInstruments,
-            SubscribeQuotes, SubscribeTrades, TradesResponse, UnsubscribeBars,
-            UnsubscribeBookDeltas, UnsubscribeCustomData, UnsubscribeQuotes, UnsubscribeTrades,
-            subscribe::SubscribeInstrumentStatus, unsubscribe::UnsubscribeInstrumentStatus,
+            SubscribeBookDeltas, SubscribeBookDepth, SubscribeCustomData, SubscribeInstrument,
+            SubscribeInstruments, SubscribeQuotes, SubscribeTrades, TradesResponse,
+            UnsubscribeBars, UnsubscribeBookDeltas, UnsubscribeBookDepth, UnsubscribeCustomData,
+            UnsubscribeQuotes, UnsubscribeTrades, subscribe::SubscribeInstrumentStatus,
+            unsubscribe::UnsubscribeInstrumentStatus,
         },
     },
 };
@@ -54,7 +56,10 @@ use nautilus_live::{
     task::{TaskGroup, TaskGroupGuard, TaskSpawner},
 };
 use nautilus_model::{
-    data::{BookOrder, CustomData, Data, DataType, OrderBookDelta, OrderBookDeltas, QuoteTick},
+    data::{
+        BookOrder, CustomData, Data, DataType, OrderBookDelta, OrderBookDeltas, QuoteTick,
+        depth::DEPTH10_LEN,
+    },
     enums::{
         AggregationSource, BookAction, BookType, MarketStatusAction, OrderSide, PriceType,
         RecordFlag,
@@ -77,6 +82,7 @@ use crate::{
     common::{
         bar::{binance_bar_data_type, binance_bars_to_custom_data, parse_binance_bar_type},
         consts::{
+            BINANCE_PARTIAL_BOOK_DEPTH,
             BINANCE_SPOT_REQUEST_WEIGHT_PER_MINUTE as SNAPSHOT_WEIGHT_PER_MINUTE, BINANCE_VENUE,
             BINANCE_WS_HEARTBEAT_SECS,
         },
@@ -84,9 +90,9 @@ use crate::{
         enums::{BinanceEnvironment, BinanceProductType},
         http_weights::depth_weight_spot as depth_request_weight,
         parse::{bar_spec_to_binance_interval, quote_to_l1_deltas},
-        status::diff_and_emit_statuses,
+        status::{InstrumentStatusCache, publish_refreshed_instruments},
         urls::{get_http_base_url_with_us, get_ws_base_url_with_us},
-        websocket::chain_command,
+        websocket::{chain_command, send_book_snapshot},
     },
     config::{BinanceDataClientConfig, BinanceSpotMarketDataMode},
     data_types::register_binance_custom_data,
@@ -136,10 +142,13 @@ pub struct BinanceSpotDataClient {
     shutdown_errors: Vec<String>,
     data_sender: EventSender<DataEvent>,
     instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
-    status_cache: Arc<AtomicMap<InstrumentId, MarketStatusAction>>,
+    status_cache: Arc<InstrumentStatusCache<MarketStatusAction>>,
     instrument_update_lock: Arc<tokio::sync::Mutex<()>>,
+    instrument_publish_lock: Arc<parking_lot::Mutex<()>>,
     book_sync: BookSyncTracker,
     book_subscriptions: Arc<AtomicMap<InstrumentId, String>>,
+    book_deltas: AHashSet<InstrumentId>,
+    book_depths: Arc<AtomicMap<InstrumentId, usize>>,
     l1_book_subscriptions: Arc<AtomicMap<InstrumentId, u32>>,
     quote_refs: Arc<AtomicMap<InstrumentId, u32>>,
     ticker_refs: Arc<AtomicMap<InstrumentId, u32>>,
@@ -254,10 +263,13 @@ impl BinanceSpotDataClient {
             shutdown_errors: Vec::new(),
             data_sender,
             instruments: Arc::new(AtomicMap::new()),
-            status_cache: Arc::new(AtomicMap::new()),
+            status_cache: Arc::new(InstrumentStatusCache::new()),
             instrument_update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            instrument_publish_lock: Arc::new(parking_lot::Mutex::new(())),
             book_sync,
             book_subscriptions: Arc::new(AtomicMap::new()),
+            book_deltas: AHashSet::new(),
+            book_depths: Arc::new(AtomicMap::new()),
             l1_book_subscriptions: Arc::new(AtomicMap::new()),
             quote_refs: Arc::new(AtomicMap::new()),
             ticker_refs: Arc::new(AtomicMap::new()),
@@ -272,6 +284,30 @@ impl BinanceSpotDataClient {
     fn send_data(sender: &EventSender<DataEvent>, data: Data) {
         if let Err(e) = sender.send(DataEvent::Data(data)) {
             log::error!("Failed to emit data event: {e}");
+        }
+    }
+
+    fn apply_requested_instruments(
+        cache: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+        instruments: &[InstrumentAny],
+        ws: &SpotWsClient,
+        sender: &EventSender<DataEvent>,
+        publish: bool,
+    ) {
+        if !publish {
+            return;
+        }
+
+        let previous = cache.load();
+        upsert_instruments(cache, instruments);
+        ws.cache_instruments(instruments);
+        for instrument in instruments {
+            if previous
+                .get(&instrument.id())
+                .is_none_or(|cached| !cached.same_definition(instrument))
+            {
+                Self::send_data(sender, instrument.clone().into());
+            }
         }
     }
 
@@ -360,28 +396,156 @@ impl BinanceSpotDataClient {
         Ok(())
     }
 
+    fn instrument_status_poll(&self) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let poll_secs = self.config.instrument_status_poll_secs;
+        if poll_secs == 0 {
+            return None;
+        }
+
+        let http = self.http_client.clone();
+        let poll_sender = self.data_sender.clone();
+        let poll_instruments = self.instruments.clone();
+        let poll_status_cache = self.status_cache.clone();
+        let poll_update_lock = self.instrument_update_lock.clone();
+        let poll_cancel = self.cancellation_token.clone();
+        let clock = self.clock;
+        let us = self.config.us;
+
+        Some(async move {
+            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(poll_secs));
+            interval.tick().await; // Skip first immediate tick
+
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let _guard = poll_update_lock.lock().await;
+
+                        match http.request_symbol_statuses(us).await {
+                            Ok(statuses) => {
+                                let inst_guard = poll_instruments.load();
+                                let new_statuses = statuses
+                                    .into_iter()
+                                    .filter(|(instrument_id, _)| {
+                                        inst_guard.contains_key(instrument_id)
+                                    })
+                                    .collect();
+                                drop(inst_guard);
+
+                                poll_status_cache.update(&new_statuses, &poll_sender, clock);
+                            }
+                            Err(e) => {
+                                log::warn!("Instrument status poll failed: {e}");
+                            }
+                        }
+                    }
+                    () = poll_cancel.cancelled() => {
+                        log::debug!("Instrument status polling task cancelled");
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
+    fn instrument_refresh(
+        &self,
+        mut previous_non_trading: Option<AHashSet<InstrumentId>>,
+    ) -> Option<impl Future<Output = ()> + Send + 'static> {
+        let refresh_mins = self.config.update_instruments_interval_mins;
+        if refresh_mins == 0 {
+            return None;
+        }
+
+        let http = self.http_client.clone();
+        let provider = self.config.instrument_provider.clone();
+        let us = self.config.us;
+        let instruments = self.instruments.clone();
+        let statuses = self.status_cache.clone();
+        let update_lock = self.instrument_update_lock.clone();
+        let publish_lock = self.instrument_publish_lock.clone();
+        let ws = self.ws_client.clone();
+        let sender = self.data_sender.clone();
+        let clock = self.clock;
+        let cancel = self.cancellation_token.clone();
+
+        Some(async move {
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(refresh_mins.saturating_mul(60)));
+            interval.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = interval.tick() => {
+                        if let Err(e) = Self::refresh_instrument_cache(
+                            &http,
+                            &provider,
+                            us,
+                            &instruments,
+                            &statuses,
+                            &update_lock,
+                            (&publish_lock, &cancel),
+                            &ws,
+                            &sender,
+                            clock,
+                            &mut previous_non_trading,
+                        ).await {
+                            log::warn!("Binance Spot instrument refresh failed: {e}");
+                        }
+                    }
+                    () = cancel.cancelled() => {
+                        log::debug!("Binance Spot instrument refresh task cancelled");
+                        break;
+                    }
+                }
+            }
+        })
+    }
+
     #[expect(clippy::too_many_arguments)]
-    async fn refresh_instrument_catalog(
+    async fn refresh_instrument_cache(
         http: &BinanceSpotHttpClient,
         provider: &crate::config::BinanceInstrumentProviderConfig,
         us: bool,
         instruments_cache: &Arc<AtomicMap<InstrumentId, InstrumentAny>>,
-        status_cache: &Arc<AtomicMap<InstrumentId, MarketStatusAction>>,
+        status_cache: &InstrumentStatusCache<MarketStatusAction>,
         instrument_update_lock: &tokio::sync::Mutex<()>,
+        publication: (&parking_lot::Mutex<()>, &CancellationToken),
         ws: &SpotWsClient,
         sender: &EventSender<DataEvent>,
         clock: &'static AtomicTime,
-        emit_status_changes: bool,
-    ) -> anyhow::Result<Vec<InstrumentAny>> {
-        let _guard = instrument_update_lock.lock().await;
-        let instruments = http
-            .request_instruments_with_config(provider, us)
+        previous_non_trading: &mut Option<AHashSet<InstrumentId>>,
+    ) -> anyhow::Result<()> {
+        let (publish_lock, cancel) = publication;
+
+        let Some(_update_guard) = cancel
+            .run_until_cancelled(instrument_update_lock.lock())
             .await
-            .context("failed to request Binance Spot instruments")?;
-        let venue_statuses = http
-            .request_symbol_statuses(us)
+        else {
+            return Ok(());
+        };
+
+        let previous = Arc::clone(&instruments_cache.load());
+
+        let Some(result) = cancel
+            .run_until_cancelled(Box::pin(http.request_instruments_with_statuses(
+                provider,
+                us,
+                &previous,
+                publication,
+            )))
             .await
-            .context("failed to request Binance Spot instrument statuses")?;
+        else {
+            return Ok(());
+        };
+
+        let _publish_guard = publish_lock.lock();
+
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
+
+        let (instruments, venue_statuses) =
+            result.context("failed to request Binance Spot instruments and statuses")?;
 
         let instrument_map = instruments
             .iter()
@@ -395,22 +559,21 @@ impl BinanceSpotDataClient {
         instruments_cache.store(instrument_map);
         ws.replace_instruments(&instruments);
 
-        if emit_status_changes {
-            let mut cached_statuses = (**status_cache.load()).clone();
-            let ts = clock.get_time_ns();
-            diff_and_emit_statuses(&status_map, &mut cached_statuses, sender, ts, ts);
-            status_cache.store(cached_statuses);
+        if previous_non_trading.is_some() {
+            status_cache.update(&status_map, sender, clock);
         } else {
-            status_cache.store(status_map);
+            status_cache.seed(status_map.clone());
         }
 
-        for instrument in &instruments {
-            if let Err(e) = sender.send(DataEvent::Data(instrument.clone().into())) {
-                log::warn!("Failed to send refreshed Binance Spot instrument: {e}");
-            }
-        }
+        publish_refreshed_instruments(
+            &instruments,
+            &previous,
+            &status_map,
+            previous_non_trading,
+            sender,
+        );
 
-        Ok(instruments)
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -421,6 +584,7 @@ impl BinanceSpotDataClient {
         ws_instruments: &Arc<AtomicMap<Ustr, InstrumentAny>>,
         book_sync: &BookSyncTracker,
         l1_book_subscriptions: &Arc<AtomicMap<InstrumentId, u32>>,
+        book_depths: &AtomicMap<InstrumentId, usize>,
         http_client: &BinanceSpotHttpClient,
         snapshot_timeout: Duration,
         clock: &'static AtomicTime,
@@ -464,7 +628,7 @@ impl BinanceSpotDataClient {
                 if let Some(instrument) = cache.get(&symbol) {
                     match parse_depth_snapshot(event, instrument, ts_init) {
                         Ok(deltas) => {
-                            Self::send_data(data_sender, Data::BookDeltas(Box::new(deltas)));
+                            send_book_snapshot(data_sender, book_depths, deltas);
                         }
                         Err(e) => log::warn!("Failed to parse Spot SBE depth snapshot: {e}"),
                     }
@@ -528,6 +692,7 @@ impl BinanceSpotDataClient {
         ws_instruments: &Arc<AtomicMap<Ustr, InstrumentAny>>,
         book_sync: &BookSyncTracker,
         l1_book_subscriptions: &Arc<AtomicMap<InstrumentId, u32>>,
+        book_depths: &AtomicMap<InstrumentId, usize>,
         http_client: &BinanceSpotHttpClient,
         snapshot_timeout: Duration,
         clock: &'static AtomicTime,
@@ -566,7 +731,7 @@ impl BinanceSpotDataClient {
                 let cache = ws_instruments.load();
                 if let Some(instrument) = cache.get(&symbol) {
                     let deltas = parse_json_depth_snapshot(event, instrument, ts_init);
-                    Self::send_data(data_sender, Data::BookDeltas(Box::new(deltas)));
+                    send_book_snapshot(data_sender, book_depths, deltas);
                 }
             }
             BinanceSpotPublicWsMessage::DepthDiff(ref event) => {
@@ -892,8 +1057,13 @@ impl DataClient for BinanceSpotDataClient {
 
     fn stop(&mut self) -> anyhow::Result<()> {
         log::info!("Stopping {id}", id = self.client_id);
-        self.session_tasks.begin_shutdown();
-        self.command_tasks.begin_shutdown();
+
+        {
+            let _guard = self.instrument_publish_lock.lock();
+            self.session_tasks.begin_shutdown();
+            self.command_tasks.begin_shutdown();
+        }
+
         self.ws_client.begin_shutdown();
         self.is_connected.store(false, Ordering::Relaxed);
         Ok(())
@@ -902,12 +1072,18 @@ impl DataClient for BinanceSpotDataClient {
     fn reset(&mut self) -> anyhow::Result<()> {
         log::debug!("Resetting {id}", id = self.client_id);
 
-        self.session_tasks.begin_shutdown();
-        self.command_tasks.begin_shutdown();
+        {
+            let _guard = self.instrument_publish_lock.lock();
+            self.session_tasks.begin_shutdown();
+            self.command_tasks.begin_shutdown();
+        }
+
         self.ws_client.begin_shutdown();
         self.is_connected.store(false, Ordering::Relaxed);
 
         self.book_subscriptions.store(AHashMap::new());
+        self.book_deltas.clear();
+        self.book_depths.store(AHashMap::new());
         self.l1_book_subscriptions.store(AHashMap::new());
         self.quote_refs.store(AHashMap::new());
         self.ticker_refs.store(AHashMap::new());
@@ -945,17 +1121,19 @@ impl DataClient for BinanceSpotDataClient {
                 ws_client.begin_shutdown();
             });
 
-        Self::refresh_instrument_catalog(
+        let mut previous_non_trading = None;
+        Self::refresh_instrument_cache(
             &self.http_client,
             &self.config.instrument_provider,
             self.config.us,
             &self.instruments,
             &self.status_cache,
             &self.instrument_update_lock,
+            (&self.instrument_publish_lock, &self.cancellation_token),
             &self.ws_client,
             &self.data_sender,
             self.clock,
-            false,
+            &mut previous_non_trading,
         )
         .await?;
 
@@ -966,14 +1144,15 @@ impl DataClient for BinanceSpotDataClient {
                     ws_client.connect().await.map_err(|e| {
                         anyhow::anyhow!("failed to connect Binance Spot SBE WebSocket: {e}")
                     })?;
-                    log::info!("Binance Spot SBE WebSocket connected");
 
+                    log::info!("Binance Spot SBE WebSocket connected");
                     let stream = ws_client.stream();
                     let sender = self.data_sender.clone();
                     let insts = self.instruments.clone();
                     let ws_insts = ws_client.instruments_cache();
                     let book_sync = self.book_sync.clone();
                     let l1_book_subs = self.l1_book_subscriptions.clone();
+                    let book_depths = self.book_depths.clone();
                     let http = self.http_client.clone();
                     let snapshot_timeout =
                         Duration::from_secs(self.config.book_snapshot_timeout_secs);
@@ -997,6 +1176,7 @@ impl DataClient for BinanceSpotDataClient {
                                         &ws_insts,
                                         &book_sync,
                                         &l1_book_subs,
+                                        &book_depths,
                                         &http,
                                         snapshot_timeout,
                                         clock,
@@ -1019,14 +1199,15 @@ impl DataClient for BinanceSpotDataClient {
                     ws_client.connect().await.map_err(|e| {
                         anyhow::anyhow!("failed to connect Binance Spot public JSON WebSocket: {e}")
                     })?;
-                    log::info!("Binance Spot public JSON WebSocket connected");
 
+                    log::info!("Binance Spot public JSON WebSocket connected");
                     let stream = ws_client.stream();
                     let sender = self.data_sender.clone();
                     let insts = self.instruments.clone();
                     let ws_insts = ws_client.instruments_cache();
                     let book_sync = self.book_sync.clone();
                     let l1_book_subs = self.l1_book_subscriptions.clone();
+                    let book_depths = self.book_depths.clone();
                     let http = self.http_client.clone();
                     let snapshot_timeout =
                         Duration::from_secs(self.config.book_snapshot_timeout_secs);
@@ -1050,6 +1231,7 @@ impl DataClient for BinanceSpotDataClient {
                                         &ws_insts,
                                         &book_sync,
                                         &l1_book_subs,
+                                        &book_depths,
                                         &http,
                                         snapshot_timeout,
                                         clock,
@@ -1069,110 +1251,24 @@ impl DataClient for BinanceSpotDataClient {
                 }
             }
 
-            let poll_secs = self.config.instrument_status_poll_secs;
-            if poll_secs > 0 {
-                let http = self.http_client.clone();
-                let poll_sender = self.data_sender.clone();
-                let poll_instruments = self.instruments.clone();
-                let poll_status_cache = self.status_cache.clone();
-                let poll_update_lock = self.instrument_update_lock.clone();
-                let poll_cancel = self.cancellation_token.clone();
-                let clock = self.clock;
-                let us = self.config.us;
-
-                let future = async move {
-                    let mut interval =
-                        tokio::time::interval(tokio::time::Duration::from_secs(poll_secs));
-                    interval.tick().await; // Skip first immediate tick
-
-                    loop {
-                        tokio::select! {
-                            _ = interval.tick() => {
-                                let _guard = poll_update_lock.lock().await;
-
-                                match http.request_symbol_statuses(us).await {
-                                    Ok(statuses) => {
-                                        let ts = clock.get_time_ns();
-                                        let inst_guard = poll_instruments.load();
-                                        let new_statuses = statuses
-                                            .into_iter()
-                                            .filter(|(instrument_id, _)| {
-                                                inst_guard.contains_key(instrument_id)
-                                            })
-                                            .collect();
-                                        drop(inst_guard);
-
-                                        let mut cache =
-                                            (**poll_status_cache.load()).clone();
-                                        diff_and_emit_statuses(
-                                            &new_statuses, &mut cache, &poll_sender, ts, ts,
-                                        );
-                                        poll_status_cache.store(cache);
-                                    }
-                                    Err(e) => {
-                                        log::warn!("Instrument status poll failed: {e}");
-                                    }
-                                }
-                            }
-                            () = poll_cancel.cancelled() => {
-                                log::debug!("Instrument status polling task cancelled");
-                                break;
-                            }
-                        }
-                    }
-                };
+            if let Some(future) = self.instrument_status_poll() {
                 self.session_tasks
                     .spawn(future)
                     .context("failed to register Binance Spot status polling task")?;
-                log::debug!("Instrument status polling started: interval={poll_secs}s");
+                log::debug!(
+                    "Instrument status polling started: interval={}s",
+                    self.config.instrument_status_poll_secs
+                );
             }
 
-            let refresh_secs = self.config.instrument_refresh_interval_secs;
-            if refresh_secs > 0 {
-                let http = self.http_client.clone();
-                let provider = self.config.instrument_provider.clone();
-                let us = self.config.us;
-                let instruments = self.instruments.clone();
-                let statuses = self.status_cache.clone();
-                let update_lock = self.instrument_update_lock.clone();
-                let ws = self.ws_client.clone();
-                let sender = self.data_sender.clone();
-                let clock = self.clock;
-                let cancel = self.cancellation_token.clone();
-
-                let future = async move {
-                    let mut interval = tokio::time::interval(Duration::from_secs(refresh_secs));
-                    interval.tick().await;
-
-                    loop {
-                        tokio::select! {
-                            _ = interval.tick() => {
-                                if let Err(e) = Self::refresh_instrument_catalog(
-                                    &http,
-                                    &provider,
-                                    us,
-                                    &instruments,
-                                    &statuses,
-                                    &update_lock,
-                                    &ws,
-                                    &sender,
-                                    clock,
-                                    true,
-                                ).await {
-                                    log::warn!("Binance Spot instrument refresh failed: {e}");
-                                }
-                            }
-                            () = cancel.cancelled() => {
-                                log::debug!("Binance Spot instrument refresh task cancelled");
-                                break;
-                            }
-                        }
-                    }
-                };
+            if let Some(future) = self.instrument_refresh(previous_non_trading) {
                 self.session_tasks
                     .spawn(future)
                     .context("failed to register Binance Spot instrument refresh task")?;
-                log::debug!("Instrument refresh started: interval={refresh_secs}s");
+                log::debug!(
+                    "Instrument refresh started: interval={}m",
+                    self.config.update_instruments_interval_mins
+                );
             }
 
             Ok::<(), anyhow::Error>(())
@@ -1198,6 +1294,8 @@ impl DataClient for BinanceSpotDataClient {
         self.teardown_partial_connect().await?;
 
         self.book_subscriptions.store(AHashMap::new());
+        self.book_deltas.clear();
+        self.book_depths.store(AHashMap::new());
         self.l1_book_subscriptions.store(AHashMap::new());
         self.quote_refs.store(AHashMap::new());
         self.ticker_refs.store(AHashMap::new());
@@ -1272,112 +1370,49 @@ impl DataClient for BinanceSpotDataClient {
 
     fn subscribe_book_deltas(&mut self, cmd: SubscribeBookDeltas) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            let cmd = cmd.with_instrument_ids(instrument_id);
-            if cmd.book_type == BookType::L1_MBP {
-                anyhow::ensure!(
-                    cmd.depth.is_none_or(|depth| depth.get() == 1),
-                    "Binance Spot L1_MBP supports depth 1 only"
-                );
-                anyhow::ensure!(
-                    !self.book_subscriptions.contains_key(&instrument_id),
-                    "cannot subscribe L1_MBP and L2_MBP for the same Binance Spot instrument"
-                );
-                self.l1_book_subscriptions.rcu(|subscriptions| {
-                    *subscriptions.entry(instrument_id).or_insert(0) += 1;
-                });
+            self.subscribe_book(&cmd.with_instrument_ids(instrument_id))?;
+            self.book_deltas.insert(instrument_id);
+            Ok(())
+        })
+    }
 
-                self.subscribe_top_of_book(instrument_id);
-                return Ok(());
-            }
-
-            if cmd.book_type != BookType::L2_MBP {
-                anyhow::bail!("Binance Spot supports L1_MBP and L2_MBP order book subscriptions");
-            }
-
+    fn subscribe_book_depth(&mut self, cmd: SubscribeBookDepth) -> anyhow::Result<()> {
+        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
             anyhow::ensure!(
-                !self.l1_book_subscriptions.contains_key(&instrument_id),
-                "cannot subscribe L1_MBP and L2_MBP for the same Binance Spot instrument"
+                cmd.book_type == BookType::L2_MBP,
+                "Binance native depth snapshots require L2_MBP"
+            );
+            let depth = cmd.depth.map_or(DEPTH10_LEN, NonZeroUsize::get);
+            anyhow::ensure!(
+                depth <= BINANCE_PARTIAL_BOOK_DEPTH,
+                "Binance native depth snapshots support at most {BINANCE_PARTIAL_BOOK_DEPTH} levels"
             );
 
-            let ws = self.ws_client.clone();
-            let symbol_lower = instrument_id.symbol.as_str().to_lowercase();
-            let stream = self.depth_stream(
-                &symbol_lower,
-                cmd.depth.map(|d| d.get()),
-                cmd.params.as_ref(),
-            )?;
+            let request = SubscribeBookDeltas::new(
+                instrument_id,
+                cmd.book_type,
+                cmd.client_id,
+                cmd.venue,
+                cmd.command_id,
+                cmd.ts_init,
+                NonZeroUsize::new(BINANCE_PARTIAL_BOOK_DEPTH),
+                cmd.managed,
+                cmd.correlation_id,
+                cmd.params.clone(),
+            );
 
-            if let Some(existing) = self.book_subscriptions.load().get(&instrument_id) {
+            if let Some(active) = self.book_depths.get_cloned(&instrument_id) {
                 anyhow::ensure!(
-                    existing == &stream,
-                    "unsubscribe before changing Binance Spot book depth or update_speed"
+                    active == depth,
+                    "Binance snapshot depth cannot change while subscribed"
                 );
-                return Ok(());
+                return self.subscribe_book(&request);
             }
 
-            if self.spot_market_data_mode == BinanceSpotMarketDataMode::Json
-                && let Some(depth) = cmd.depth
-            {
-                // Explicit depth requests use partial-book streams. Full-depth JSON
-                // subscriptions fall through to the REST snapshot + @depth diff path.
-                let depth = depth.get();
-
-                if !BOOK_DEPTHS_JSON.contains(&depth) {
-                    anyhow::bail!(
-                        "Invalid depth {depth} for Binance Spot JSON order book. \
-                        Valid values: {BOOK_DEPTHS_JSON:?}"
-                    );
-                }
-
-                self.book_subscriptions
-                    .insert(instrument_id, stream.clone());
-                self.spawn_ws(
-                    chain_command(&self.book_command_tail, async move {
-                        ws.subscribe(vec![stream])
-                            .await
-                            .context("book deltas subscription")
-                    }),
-                    "order book subscription",
-                );
-
-                return Ok(());
-            }
-
-            match cmd.depth.map(|d| d.get()) {
-                // Partial book streams are self-contained snapshots.
-                Some(depth) => {
-                    anyhow::ensure!(
-                        depth == 20,
-                        "Binance Spot SBE partial books support depth 20 only; use JSON market data for other depths"
-                    );
-                    self.book_subscriptions
-                        .insert(instrument_id, stream.clone());
-                    self.spawn_ws(
-                        chain_command(&self.book_command_tail, async move {
-                            ws.subscribe(vec![stream])
-                                .await
-                                .context("book deltas subscription")
-                        }),
-                        "order book subscription",
-                    );
-                }
-                // Full book diffs are seeded by a REST snapshot and replayed.
-                None => {
-                    self.book_subscriptions
-                        .insert(instrument_id, stream.clone());
-
-                    // Resync from the next diff, cancelling any recovery from a prior subscription
-                    self.book_sync.subscribe(instrument_id);
-
-                    self.spawn_ws(
-                        chain_command(&self.book_command_tail, async move {
-                            ws.subscribe(vec![stream])
-                                .await
-                                .context("book deltas subscription")
-                        }),
-                        "order book subscription",
-                    );
-                }
+            self.book_depths.insert(instrument_id, depth);
+            if let Err(e) = self.subscribe_book(&request) {
+                self.book_depths.remove(&instrument_id);
+                return Err(e);
             }
 
             Ok(())
@@ -1446,51 +1481,40 @@ impl DataClient for BinanceSpotDataClient {
             log::debug!(
                 "subscribe_instrument_status: {instrument_id} (status changes detected via periodic exchange info polling)",
             );
+
+            self.status_cache
+                .replay(instrument_id, &self.data_sender, self.clock);
+
             Ok(())
         })
     }
 
     fn unsubscribe_book_deltas(&mut self, cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
         execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
-            if let Some(count) = self
-                .l1_book_subscriptions
-                .load()
-                .get(&instrument_id)
-                .copied()
-            {
-                if count == 1 {
-                    self.l1_book_subscriptions.remove(&instrument_id);
-                } else {
-                    self.l1_book_subscriptions.rcu(|subscriptions| {
-                        if let Some(existing) = subscriptions.get_mut(&instrument_id) {
-                            *existing -= 1;
-                        }
-                    });
-                }
-
-                self.unsubscribe_top_of_book(instrument_id);
-                return Ok(());
+            self.book_deltas.remove(&instrument_id);
+            if !self.book_depths.contains_key(&instrument_id) {
+                self.unsubscribe_book(&cmd.with_instrument_ids(instrument_id))?;
             }
 
-            let ws = self.ws_client.clone();
+            Ok(())
+        })
+    }
 
-            // Stop book sync so an in-flight snapshot cannot emit after unsubscribe
-            let stream = self.book_subscriptions.load().get(&instrument_id).cloned();
-            self.book_subscriptions.remove(&instrument_id);
-            self.book_sync.remove(instrument_id);
-
-            let Some(stream) = stream else {
-                return Ok(());
-            };
-
-            self.spawn_ws(
-                chain_command(&self.book_command_tail, async move {
-                    ws.unsubscribe(vec![stream])
-                        .await
-                        .context("book deltas unsubscribe")
-                }),
-                "order book unsubscribe",
-            );
+    fn unsubscribe_book_depth(&mut self, cmd: &UnsubscribeBookDepth) -> anyhow::Result<()> {
+        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            self.book_depths.remove(&instrument_id);
+            if !self.book_deltas.contains(&instrument_id) {
+                let request = UnsubscribeBookDeltas::new(
+                    instrument_id,
+                    cmd.client_id,
+                    cmd.venue,
+                    cmd.command_id,
+                    cmd.ts_init,
+                    cmd.correlation_id,
+                    cmd.params.clone(),
+                );
+                self.unsubscribe_book(&request)?;
+            }
 
             Ok(())
         })
@@ -1598,13 +1622,18 @@ impl DataClient for BinanceSpotDataClient {
 
     fn request_instruments(&self, request: RequestInstruments) -> anyhow::Result<()> {
         let http = self.http_client.clone();
+        let ws = self.ws_client.clone();
         let sender = self.data_sender.clone();
+        let instrument_update_lock = self.instrument_update_lock.clone();
+        let instrument_publish_lock = self.instrument_publish_lock.clone();
+        let cancel = self.command_tasks.cancellation_token();
         let instruments_cache = self.instruments.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let venue = self.venue();
         let start = request.start;
         let end = request.end;
+        let publish = start.is_none() && end.is_none();
         let params = request.params;
         let clock = self.clock;
         let provider = self.config.instrument_provider.clone();
@@ -1613,9 +1642,41 @@ impl DataClient for BinanceSpotDataClient {
         let end_nanos = datetime_to_unix_nanos(end);
 
         self.spawn_command(async move {
-            match http.request_instruments_with_config(&provider, us).await {
+            let Some(_update_guard) = cancel
+                .run_until_cancelled(instrument_update_lock.lock())
+                .await
+            else {
+                return;
+            };
+
+            let Some(result) = cancel
+                .run_until_cancelled(Box::pin(http.request_instruments_in_generation(
+                    &provider,
+                    us,
+                    &instrument_publish_lock,
+                    &cancel,
+                    publish,
+                )))
+                .await
+            else {
+                return;
+            };
+
+            let _publish_guard = instrument_publish_lock.lock();
+
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            match result {
                 Ok(instruments) => {
-                    upsert_instruments(&instruments_cache, &instruments);
+                    Self::apply_requested_instruments(
+                        &instruments_cache,
+                        &instruments,
+                        &ws,
+                        &sender,
+                        publish,
+                    );
 
                     let response = DataResponse::Instruments(InstrumentsResponse::new(
                         request_id,
@@ -1643,12 +1704,17 @@ impl DataClient for BinanceSpotDataClient {
         let instrument_id = request.single_instrument_id()?;
 
         let http = self.http_client.clone();
+        let ws = self.ws_client.clone();
         let sender = self.data_sender.clone();
+        let instrument_update_lock = self.instrument_update_lock.clone();
+        let instrument_publish_lock = self.instrument_publish_lock.clone();
+        let cancel = self.command_tasks.cancellation_token();
         let instruments = self.instruments.clone();
         let request_id = request.request_id;
         let client_id = request.client_id.unwrap_or(self.client_id);
         let start = request.start;
         let end = request.end;
+        let publish = start.is_none() && end.is_none();
         let params = request.params;
         let clock = self.clock;
         let provider = self.config.instrument_provider.clone();
@@ -1657,9 +1723,41 @@ impl DataClient for BinanceSpotDataClient {
         let end_nanos = datetime_to_unix_nanos(end);
 
         self.spawn_command(async move {
-            match http.request_instruments_with_config(&provider, us).await {
+            let Some(_update_guard) = cancel
+                .run_until_cancelled(instrument_update_lock.lock())
+                .await
+            else {
+                return;
+            };
+
+            let Some(result) = cancel
+                .run_until_cancelled(Box::pin(http.request_instruments_in_generation(
+                    &provider,
+                    us,
+                    &instrument_publish_lock,
+                    &cancel,
+                    publish,
+                )))
+                .await
+            else {
+                return;
+            };
+
+            let _publish_guard = instrument_publish_lock.lock();
+
+            if cancel.is_cancelled() {
+                return;
+            }
+
+            match result {
                 Ok(all_instruments) => {
-                    upsert_instruments(&instruments, &all_instruments);
+                    Self::apply_requested_instruments(
+                        &instruments,
+                        &all_instruments,
+                        &ws,
+                        &sender,
+                        publish,
+                    );
 
                     let instrument = all_instruments
                         .into_iter()
@@ -1905,6 +2003,164 @@ impl DataClient for BinanceSpotDataClient {
 }
 
 impl BinanceSpotDataClient {
+    fn subscribe_book(&self, cmd: &SubscribeBookDeltas) -> anyhow::Result<()> {
+        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            let cmd = cmd.with_instrument_ids(instrument_id);
+            if cmd.book_type == BookType::L1_MBP {
+                anyhow::ensure!(
+                    cmd.depth.is_none_or(|depth| depth.get() == 1),
+                    "Binance Spot L1_MBP supports depth 1 only"
+                );
+                anyhow::ensure!(
+                    !self.book_subscriptions.contains_key(&instrument_id),
+                    "cannot subscribe L1_MBP and L2_MBP for the same Binance Spot instrument"
+                );
+                self.l1_book_subscriptions.rcu(|subscriptions| {
+                    *subscriptions.entry(instrument_id).or_insert(0) += 1;
+                });
+
+                self.subscribe_top_of_book(instrument_id);
+                return Ok(());
+            }
+
+            if cmd.book_type != BookType::L2_MBP {
+                anyhow::bail!("Binance Spot supports L1_MBP and L2_MBP order book subscriptions");
+            }
+
+            anyhow::ensure!(
+                !self.l1_book_subscriptions.contains_key(&instrument_id),
+                "cannot subscribe L1_MBP and L2_MBP for the same Binance Spot instrument"
+            );
+            let ws = self.ws_client.clone();
+            let symbol_lower = instrument_id.symbol.as_str().to_lowercase();
+            let stream = self.depth_stream(
+                &symbol_lower,
+                cmd.depth.map(|d| d.get()),
+                cmd.params.as_ref(),
+            )?;
+
+            if let Some(existing) = self.book_subscriptions.load().get(&instrument_id) {
+                anyhow::ensure!(
+                    existing == &stream,
+                    "unsubscribe before changing Binance Spot book depth or update_speed"
+                );
+                return Ok(());
+            }
+
+            if self.spot_market_data_mode == BinanceSpotMarketDataMode::Json
+                && let Some(depth) = cmd.depth
+            {
+                // Explicit depth requests use partial-book streams. Full-depth JSON
+                // subscriptions fall through to the REST snapshot + @depth diff path.
+                let depth = depth.get();
+
+                if !BOOK_DEPTHS_JSON.contains(&depth) {
+                    anyhow::bail!(
+                        "Invalid depth {depth} for Binance Spot JSON order book. \
+                        Valid values: {BOOK_DEPTHS_JSON:?}"
+                    );
+                }
+
+                self.book_subscriptions
+                    .insert(instrument_id, stream.clone());
+                self.spawn_ws(
+                    chain_command(&self.book_command_tail, async move {
+                        ws.subscribe(vec![stream])
+                            .await
+                            .context("book deltas subscription")
+                    }),
+                    "order book subscription",
+                );
+
+                return Ok(());
+            }
+
+            match cmd.depth.map(|d| d.get()) {
+                // Partial book streams are self-contained snapshots.
+                Some(depth) => {
+                    anyhow::ensure!(
+                        depth == 20,
+                        "Binance Spot SBE partial books support depth 20 only; use JSON market data for other depths"
+                    );
+                    self.book_subscriptions
+                        .insert(instrument_id, stream.clone());
+                    self.spawn_ws(
+                        chain_command(&self.book_command_tail, async move {
+                            ws.subscribe(vec![stream])
+                                .await
+                                .context("book deltas subscription")
+                        }),
+                        "order book subscription",
+                    );
+                }
+                // Full book diffs are seeded by a REST snapshot and replayed.
+                None => {
+                    self.book_subscriptions
+                        .insert(instrument_id, stream.clone());
+
+                    // Resync from the next diff, cancelling any recovery from a prior subscription
+                    self.book_sync.subscribe(instrument_id);
+                    self.spawn_ws(
+                        chain_command(&self.book_command_tail, async move {
+                            ws.subscribe(vec![stream])
+                                .await
+                                .context("book deltas subscription")
+                        }),
+                        "order book subscription",
+                    );
+                }
+            }
+
+            Ok(())
+        })
+    }
+
+    fn unsubscribe_book(&self, cmd: &UnsubscribeBookDeltas) -> anyhow::Result<()> {
+        execute_instrument_subscriptions(&cmd.instrument_ids, |instrument_id| {
+            if let Some(count) = self
+                .l1_book_subscriptions
+                .load()
+                .get(&instrument_id)
+                .copied()
+            {
+                if count == 1 {
+                    self.l1_book_subscriptions.remove(&instrument_id);
+                } else {
+                    self.l1_book_subscriptions.rcu(|subscriptions| {
+                        if let Some(existing) = subscriptions.get_mut(&instrument_id) {
+                            *existing -= 1;
+                        }
+                    });
+                }
+
+                self.unsubscribe_top_of_book(instrument_id);
+                return Ok(());
+            }
+
+            let ws = self.ws_client.clone();
+
+            // Stop book sync so an in-flight snapshot cannot emit after unsubscribe
+            let stream = self.book_subscriptions.load().get(&instrument_id).cloned();
+            self.book_subscriptions.remove(&instrument_id);
+            self.book_sync.remove(instrument_id);
+
+            let Some(stream) = stream else {
+                return Ok(());
+            };
+
+            self.spawn_ws(
+                chain_command(&self.book_command_tail, async move {
+                    ws.unsubscribe(vec![stream])
+                        .await
+                        .context("book deltas unsubscribe")
+                }),
+                "order book unsubscribe",
+            );
+
+            Ok(())
+        })
+    }
+
     fn depth_stream(
         &self,
         symbol: &str,
@@ -1995,7 +2251,7 @@ impl BinanceSpotDataClient {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 enum SpotWsClient {
     Sbe(BinanceSpotWebSocketClient),
     JsonPublic(BinanceSpotPublicJsonWebSocketClient),
@@ -2006,6 +2262,13 @@ impl SpotWsClient {
         match self {
             Self::Sbe(client) => client.has_credentials(),
             Self::JsonPublic(_) => true, // Public JSON streams require no credentials
+        }
+    }
+
+    fn cache_instruments(&self, instruments: &[InstrumentAny]) {
+        match self {
+            Self::Sbe(client) => client.cache_instruments(instruments),
+            Self::JsonPublic(client) => client.cache_instruments(instruments),
         }
     }
 
@@ -2181,7 +2444,7 @@ mod tests {
     #[case::snapshot("snapshot")]
     #[case::diff("diff")]
     fn handle_ws_message_rejects_invalid_sbe_then_processes_valid_bbo(#[case] kind: &str) {
-        let ts_init = UnixNanos::from(1_800_000_000_000_000_000u64);
+        let ts_init = UnixNanos::from(1_800_000_000_000_000_000_u64);
         let clock = Box::leak(Box::new(AtomicTime::new(false, ts_init)));
         let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
         let instruments = Arc::new(AtomicMap::new());
@@ -2287,6 +2550,7 @@ mod tests {
             &ws_instruments,
             &book_sync,
             &l1_book_subscriptions,
+            &AtomicMap::new(),
             &http_client,
             Duration::from_secs(10),
             clock,
@@ -2304,6 +2568,7 @@ mod tests {
             &ws_instruments,
             &book_sync,
             &l1_book_subscriptions,
+            &AtomicMap::new(),
             &http_client,
             Duration::from_secs(10),
             clock,
@@ -2583,3 +2848,7 @@ mod tests {
         assert_eq!(classified, expected);
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/integration/spot/data_client.rs"]
+mod data_client_tests;

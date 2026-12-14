@@ -27,10 +27,7 @@ use nautilus_model::data::{
     to_variant,
 };
 use nautilus_model::{
-    data::{
-        NautilusDataType, NautilusRecordType,
-        greeks::{GreeksData, PortfolioGreeks},
-    },
+    data::{NautilusDataType, NautilusRecordType},
     events::{
         AccountState, OrderAccepted, OrderCancelDenied, OrderCancelRejected, OrderCanceled,
         OrderDenied, OrderEmulated, OrderExpired, OrderFillVoided, OrderFilled, OrderInitialized,
@@ -120,7 +117,7 @@ pub(crate) fn data_to_arrow_batches(
 }
 
 #[cfg(feature = "python")]
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct BatchIdentity {
     identifier: String,
     price_precision: Option<u8>,
@@ -307,8 +304,6 @@ macro_rules! dispatch_record_type {
             NautilusRecordType::FillReport => $call::<FillReport>($($arg),*),
             NautilusRecordType::PositionStatusReport => $call::<PositionStatusReport>($($arg),*),
             NautilusRecordType::ExecutionMassStatus => $call::<ExecutionMassStatus>($($arg),*),
-            NautilusRecordType::GreeksData => $call::<GreeksData>($($arg),*),
-            NautilusRecordType::PortfolioGreeks => $call::<PortfolioGreeks>($($arg),*),
             #[cfg(feature = "defi")]
             NautilusRecordType::Defi => {
                 anyhow::bail!("Catalog Arrow queries do not support DeFi records")
@@ -351,7 +346,7 @@ where
     let decoded = batches
         .into_iter()
         .map(|batch| {
-            let metadata = batch.schema().metadata().clone();
+            let metadata = batch.schema_ref().metadata().into();
             T::decode_typed_batch(&metadata, batch)
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -499,7 +494,7 @@ mod tests {
         let decoded = batches
             .into_iter()
             .flat_map(|batch| {
-                let metadata = batch.schema().metadata().clone();
+                let metadata = batch.schema().metadata().into();
                 QuoteTick::decode_batch(&metadata, batch).unwrap()
             })
             .collect::<Vec<_>>();

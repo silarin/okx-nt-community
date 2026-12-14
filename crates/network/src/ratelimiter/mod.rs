@@ -238,8 +238,11 @@ where
     C: Clock,
 {
     /// Adds or updates a quota for a specific key.
+    ///
+    /// Clears the key's prior usage, so earlier checks do not count against the new quota.
     pub fn add_quota_for_key(&self, key: K, value: Quota) {
         let _guard = self.decision_lock.lock();
+        self.state.remove(&key);
         self.gcra.insert(key, Gcra::new(value));
     }
 
@@ -251,25 +254,16 @@ where
     pub fn check_key(&self, key: &K) -> Result<(), NotUntil<C::Instant>> {
         let _guard = self.decision_lock.lock();
 
-        match self.gcra.get(key) {
-            Some(quota) => quota.test_and_update(self.start, key, &self.state, self.clock.now()),
-            None => self.default_gcra.as_ref().map_or(Ok(()), |gcra| {
-                gcra.test_and_update(self.start, key, &self.state, self.clock.now())
-            }),
-        }
+        self.with_key_gcra(key, |gcra| {
+            gcra.test_and_update(self.start, key, &self.state, self.clock.now())
+        })
+        .unwrap_or(Ok(()))
     }
 
     /// Waits until the specified key is ready (not rate-limited).
     pub async fn until_key_ready(&self, key: &K) {
-        loop {
-            match self.check_key(key) {
-                Ok(()) => {
-                    break;
-                }
-                Err(e) => {
-                    self.clock.sleep(e.wait_time_from(self.clock.now())).await;
-                }
-            }
+        while let Err(e) = self.check_key(key) {
+            self.clock.sleep(e.wait_time_from(self.clock.now())).await;
         }
     }
 
@@ -315,14 +309,7 @@ where
                 .copied()
                 .or_else(|| self.state.get(key).and_then(|state| state.load()));
 
-            let decision = match self.gcra.get(key) {
-                Some(quota) => Some(quota.test(self.start, tat, now)),
-                None => self
-                    .default_gcra
-                    .as_ref()
-                    .map(|gcra| gcra.test(self.start, tat, now)),
-            };
-
+            let decision = self.with_key_gcra(key, |gcra| gcra.test(self.start, tat, now));
             match decision {
                 Some(Ok(next)) => {
                     planned.insert(key, next);
@@ -338,6 +325,14 @@ where
         match wait {
             Some(wait) => Err(wait),
             None => Ok(planned),
+        }
+    }
+
+    // A keyed quota overrides the default; a key with neither is unlimited and yields `None`
+    fn with_key_gcra<R>(&self, key: &K, f: impl FnOnce(&Gcra) -> R) -> Option<R> {
+        match self.gcra.get(key) {
+            Some(gcra) => Some(f(&gcra)),
+            None => self.default_gcra.as_ref().map(f),
         }
     }
 
@@ -420,11 +415,31 @@ mod tests {
 
     use super::{
         DashMapStateStore, RateLimiter,
-        clock::{Clock, FakeRelativeClock},
+        clock::{Clock, FakeRelativeClock, Reference},
         gcra::Gcra,
         nanos::Nanos,
         quota::Quota,
     };
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_until_key_ready_waits_for_replenishment() {
+        let limiter = RateLimiter::new_with_clock(
+            Some(Quota::per_second(NonZeroU32::new(1).unwrap()).unwrap()),
+            vec![],
+            FakeRelativeClock::default(),
+        );
+        let key = "key".to_string();
+        assert!(limiter.check_key(&key).is_ok());
+        let before = limiter.clock.now();
+
+        limiter.until_key_ready(&key).await;
+        let waited = limiter.clock.now().duration_since(before);
+        let after_ready = limiter.check_key(&key);
+
+        assert_eq!(waited, Nanos::from(Duration::from_secs(1)));
+        assert!(after_ready.is_err());
+    }
 
     fn initialize_mock_rate_limiter() -> RateLimiter<String, FakeRelativeClock> {
         let clock = FakeRelativeClock::default();
@@ -591,6 +606,40 @@ mod tests {
         assert!(mock_limiter.check_key(&"default".to_string()).is_ok());
         assert!(mock_limiter.check_key(&"default".to_string()).is_ok());
         assert!(mock_limiter.check_key(&"default".to_string()).is_err());
+    }
+
+    #[rstest]
+    #[case::replaces_keyed_quota(true)]
+    #[case::replaces_default_quota(false)]
+    fn test_add_quota_for_key_resets_key_state(#[case] slow_is_keyed: bool) {
+        let burst = 3;
+        let interval = Duration::from_nanos(100);
+        let slow = Quota::with_period(Duration::from_secs(3600)).unwrap();
+        let fast = Quota::with_period(interval)
+            .unwrap()
+            .allow_burst(NonZeroU32::new(burst).unwrap());
+        let key = "requests";
+        let other = "other";
+        let clock = FakeRelativeClock::default();
+        let limiter = if slow_is_keyed {
+            RateLimiter::new_with_clock(None, vec![(key, slow), (other, slow)], clock.clone())
+        } else {
+            RateLimiter::new_with_clock(Some(slow), vec![], clock.clone())
+        };
+
+        assert_eq!(limiter.check_key(&key), Ok(()));
+        assert_eq!(limiter.check_key(&other), Ok(()));
+
+        limiter.add_quota_for_key(key, fast);
+
+        for _ in 0..burst {
+            assert_eq!(limiter.check_key(&key), Ok(()));
+        }
+
+        let denied = limiter.check_key(&key).unwrap_err();
+        assert_eq!(denied.quota(), fast);
+        assert_eq!(denied.wait_time_from(clock.now()), interval);
+        assert_eq!(limiter.check_key(&other).unwrap_err().quota(), slow);
     }
 
     #[rstest]
@@ -851,25 +900,25 @@ mod tests {
     #[rstest]
     #[should_panic(expected = "t cannot be zero")]
     fn test_from_gcra_parameters_panics_on_zero_t() {
-        let _ = Quota::from_gcra_parameters(Nanos::from(0u64), Nanos::from(100u64));
+        let _ = Quota::from_gcra_parameters(Nanos::from(0_u64), Nanos::from(100_u64));
     }
 
     #[rstest]
     #[should_panic(expected = "tau/t results in zero burst capacity")]
     fn test_from_gcra_parameters_panics_on_zero_division() {
         // tau=1, t=2 → integer division yields 0
-        let _ = Quota::from_gcra_parameters(Nanos::from(2u64), Nanos::from(1u64));
+        let _ = Quota::from_gcra_parameters(Nanos::from(2_u64), Nanos::from(1_u64));
     }
 
     #[rstest]
     #[should_panic(expected = "tau/t exceeds u32::MAX")]
     fn test_from_gcra_parameters_panics_on_overflow() {
-        let _ = Quota::from_gcra_parameters(Nanos::from(1u64), Nanos::from(u64::MAX));
+        let _ = Quota::from_gcra_parameters(Nanos::from(1_u64), Nanos::from(u64::MAX));
     }
 
     #[rstest]
     fn test_concurrent_check_key_respects_burst() {
-        let rate = 10u32;
+        let rate = 10_u32;
         let clock = FakeRelativeClock::default();
         let start = clock.now();
 

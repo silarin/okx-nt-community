@@ -595,7 +595,7 @@ impl TryFrom<OrderInitialized> for MarketToLimitOrder {
             event.event_id,
             event.ts_event,
         )?;
-        order.set_init_reconciliation(event.reconciliation);
+        order.set_init_metadata(event.reconciliation, event.causation_id, event.ts_init);
         Ok(order)
     }
 }
@@ -718,12 +718,14 @@ mod tests {
             .quantity(Quantity::from(10))
             .build();
         let mut accepted_order = TestOrderStubs::make_accepted_order(&order);
+
         let state = (
             accepted_order.status(),
             accepted_order.previous_status(),
             accepted_order.ts_last(),
             accepted_order.events().len(),
         );
+
         let event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),
@@ -787,6 +789,7 @@ mod tests {
 
         // Update the order with a price
         let price = Price::new(90.0, 2);
+
         let update_event = OrderUpdated {
             client_order_id: accepted_order.client_order_id(),
             strategy_id: accepted_order.strategy_id(),

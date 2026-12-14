@@ -109,7 +109,7 @@ pub fn deserialize_optional<'de, D: Deserializer<'de>>(
 /// - Representing the value requires rounding.
 pub fn deserialize_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
     let raw = Box::<RawValue>::deserialize(deserializer)?;
-    parse_json(&raw).map_err(D::Error::custom)
+    parse_json(&raw)
 }
 
 /// Deserializes an optional exact JSON decimal, accepting null as `None`.
@@ -123,7 +123,7 @@ pub fn deserialize_optional_json<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Decimal>, D::Error> {
     Option::<Box<RawValue>>::deserialize(deserializer)?
-        .map(|raw| parse_json(&raw).map_err(D::Error::custom))
+        .map(|raw| parse_json(&raw))
         .transpose()
 }
 
@@ -246,9 +246,9 @@ pub fn parse(value: &str) -> Result<Decimal, rust_decimal::Error> {
     Decimal::try_from_i128_with_scale(if negative { -mantissa } else { mantissa }, scale)
 }
 
-fn parse_json(raw: &RawValue) -> Result<Decimal, String> {
-    let text = json_token_text(raw).map_err(|e| e.to_string())?;
-    parse(&text).map_err(|e| e.to_string())
+fn parse_json<E: Error>(raw: &RawValue) -> Result<Decimal, E> {
+    let text = json_token_text(raw).map_err(E::custom)?;
+    parse(&text).map_err(E::custom)
 }
 
 struct ExactDecimalVisitor;
@@ -325,10 +325,10 @@ mod tests {
 
     use crate::serialization::{self, decimal};
 
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Exact(#[serde(with = "decimal")] Decimal);
 
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Raw(
         #[serde(
             deserialize_with = "decimal::deserialize_json",
@@ -337,7 +337,7 @@ mod tests {
         Decimal,
     );
 
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct Optional {
         #[serde(
             default,
@@ -486,7 +486,6 @@ mod tests {
     fn object(token: &str, tagged: bool) -> String {
         let mut fields = BTreeMap::new();
         fields.insert("value", RawValue::from_string(token.to_string()).unwrap());
-
         if tagged {
             fields.insert(
                 "kind",
@@ -520,6 +519,7 @@ mod tests {
             let direct = serde_json::from_str::<Exact>(token);
             let buffered = serde_json::from_value::<Exact>(Value::Number(number.clone()));
             let from_number = decimal::deserialize(number.clone());
+
             if arbitrary_precision() || number.is_i64() || number.is_u64() {
                 assert_eq!(direct.unwrap(), Exact(expected));
                 assert_eq!(
@@ -888,7 +888,7 @@ mod tests {
         }
     }
 
-    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct StringDecimal(
         #[serde(
             deserialize_with = "decimal::deserialize",
@@ -914,8 +914,8 @@ mod tests {
         #[rstest]
         fn prop_roundtrips_and_exponent_rescaling(
             mantissa in Decimal::MIN.mantissa()..=Decimal::MAX.mantissa(),
-            scale in 0u32..=Decimal::MAX_SCALE,
-            zeros in 0usize..=35,
+            scale in 0_u32..=Decimal::MAX_SCALE,
+            zeros in 0_usize..=35,
         ) {
             let expected = Decimal::try_from_i128_with_scale(mantissa, scale).unwrap();
             let scientific = format!("{mantissa}{}e-{}", "0".repeat(zeros), scale as usize + zeros);

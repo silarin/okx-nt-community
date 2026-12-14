@@ -26,12 +26,15 @@ use nautilus_core::{
     Params, UUID4, UnixNanos, string::secret::SecretString, time::get_atomic_clock_realtime,
 };
 use nautilus_finfeed::{
-    config::FinFeedDataClientConfig, data::FinFeedDataClient, http::client::FinFeedHttpConfig,
+    config::FinFeedDataClientConfig,
+    data::FinFeedDataClient,
+    http::{client::FinFeedHttpConfig, parse::parse_instrument},
     instruments::FinFeedInstrumentSelection,
+    loaders::FinFeedDataLoader,
 };
 use nautilus_model::{
     data::{Bar, BarType, Data, QuoteTick, TradeTick},
-    enums::{AggressorSide, BookType, RecordFlag},
+    enums::{AggressorSide, BookAction, BookType},
     identifiers::{ClientId, InstrumentId, TradeId},
     instruments::{Instrument, InstrumentAny},
     orderbook::OrderBook,
@@ -325,14 +328,14 @@ async fn quotes_and_trades_preserve_envelopes_boundaries_order_and_exact_limits(
             .lines()
             .next()
             .unwrap()
-            .ends_with("/history/quotes?date=2026-10-11&limit=10000 HTTP/1.1")
+            .ends_with("/history/quotes?time_start=2026-10-11T00%3A00%3A00.0000000Z&time_end=2026-10-11T01%3A00%3A00.0000000Z&limit=10000 HTTP/1.1")
     );
     assert!(
         requests[3]
             .lines()
             .next()
             .unwrap()
-            .ends_with("/history/trades?date=2026-10-11&limit=10000 HTTP/1.1")
+            .ends_with("/history/trades?time_start=2026-10-11T00%3A00%3A00.0000000Z&time_end=2026-10-11T01%3A00%3A00.0000000Z&limit=10000 HTTP/1.1")
     );
 }
 
@@ -681,7 +684,9 @@ async fn quote_history_preserves_every_tick() {
     assert_eq!(requests.len(), 3);
     assert_request(
         &requests[2],
-        &format!("/v1/activity/POLYMARKET/{MARKET_ID}/history/quotes?date=2026-10-11&limit=10000"),
+        &format!(
+            "/v1/activity/POLYMARKET/{MARKET_ID}/history/quotes?time_start=2026-10-11T00%3A00%3A00.0000000Z&time_end=2026-10-11T02%3A00%3A00.0000000Z&limit=10000"
+        ),
         &http,
     );
 }
@@ -699,28 +704,43 @@ async fn mixed_activity_preserves_every_tick() {
     .await;
     let (mut client, mut receiver) =
         connected_selection(http.clone(), vec![market_id.into()], 60_000).await;
-    client
-        .subscribe_quotes(SubscribeQuotes::new(
-            id,
-            Some(client.client_id()),
-            None,
-            UUID4::new(),
-            UnixNanos::from(11),
-            None,
-            None,
-        ))
-        .unwrap();
-    client
-        .subscribe_trades(SubscribeTrades::new(
-            id,
-            Some(client.client_id()),
-            None,
-            UUID4::new(),
-            UnixNanos::from(13),
-            None,
-            None,
-        ))
-        .unwrap();
+
+    let target = format!("/v1/activity/POLYMARKET/{market_id}/latest?limit=100");
+
+    let cancelled = peer
+        .cancel_request(
+            &mut client,
+            &target,
+            |client| {
+                client
+                    .subscribe_quotes(SubscribeQuotes::new(
+                        id,
+                        Some(client.client_id()),
+                        None,
+                        UUID4::new(),
+                        UnixNanos::from(11),
+                        None,
+                        None,
+                    ))
+                    .unwrap();
+            },
+            |client| {
+                client
+                    .subscribe_trades(SubscribeTrades::new(
+                        id,
+                        Some(client.client_id()),
+                        None,
+                        UUID4::new(),
+                        UnixNanos::from(13),
+                        None,
+                        None,
+                    ))
+                    .unwrap();
+            },
+        )
+        .await;
+
+    assert_request(&cancelled, &target, &http);
     let mut actual = Vec::new();
     for _ in 0..18 {
         actual.push(event(&mut receiver).await);
@@ -876,11 +896,7 @@ async fn mixed_activity_preserves_every_tick() {
     assert!(receiver.try_recv().is_err());
     let requests = peer.await.unwrap();
     assert_eq!(requests.len(), 3);
-    assert_request(
-        &requests[2],
-        &format!("/v1/activity/POLYMARKET/{market_id}/latest?limit=100"),
-        &http,
-    );
+    assert_request(&requests[2], &target, &http);
 }
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
@@ -994,10 +1010,12 @@ fn invalid_configuration_is_rejected() {
 
 #[rstest]
 #[case("quote-rounding")]
+#[case("quote-crossed-after-limit")]
 #[case("trade-id")]
+#[case("trade-exchange-id")]
 #[case("trade-identity")]
 #[case("trade-zero")]
-#[case("history-cap")]
+#[case("history-cursor")]
 #[case("history-price")]
 #[case("history-action")]
 #[case("history-empty")]
@@ -1008,7 +1026,7 @@ fn invalid_configuration_is_rejected() {
 #[case("bar-price")]
 #[case("bar-duration")]
 #[case("http-failure")]
-#[case("saturation")]
+#[case("quote-cursor")]
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
 async fn failed_requests_emit_no_partial_response(#[case] scenario: &str) {
@@ -1022,16 +1040,13 @@ async fn failed_requests_emit_no_partial_response(#[case] scenario: &str) {
     .unwrap();
 
     match scenario {
-        "history-cap" => {
-            let mut rows = body.as_array().unwrap()[..4].to_vec();
-            rows.extend(vec![body[4].clone(); 9996]);
-            body = serde_json::Value::Array(rows);
-        }
         "history-price" => body[1]["price"] = json!("0.30001"),
-        "history-action" => body[11]["update_type"] = json!(99),
+        "history-action" => body[7]["update_type"] = json!(99),
         "history-empty" => body = serde_json::Value::Array(Vec::new()),
         "quote-rounding" => body[0]["bid"] = json!("0.12345"),
+        "quote-crossed-after-limit" => body[5]["bid"] = json!("0.7"),
         "trade-id" => body[0]["id"] = serde_json::Value::Null,
+        "trade-exchange-id" => body[0]["trade_id_exch_guid"] = json!(""),
         "trade-identity" => body[0]["market_id"] = json!("wrong-market"),
         "trade-zero" => body[0]["quantity"] = json!("0"),
         "book-last-level" => body["bids"][35]["size"] = json!("1.0000001"),
@@ -1040,8 +1055,7 @@ async fn failed_requests_emit_no_partial_response(#[case] scenario: &str) {
         "book-crossed" => body["bids"][35]["price"] = json!("0.9999"),
         "bar-price" => body[0]["price_high"] = json!("0.01"),
         "bar-duration" => body[0]["time_period_end"] = json!("2020-10-11T00:01:30Z"),
-        "saturation" => body = serde_json::Value::Array(vec![body[0].clone(); 10_000]),
-        "http-failure" => {}
+        "history-cursor" | "quote-cursor" | "http-failure" => {}
         _ => panic!("unknown scenario"),
     }
 
@@ -1058,9 +1072,15 @@ async fn failed_requests_emit_no_partial_response(#[case] scenario: &str) {
         ));
     }
 
+    let headers = match scenario {
+        "history-cursor" => "X-Next-Time-Start: invalid\r\n",
+        "quote-cursor" => "X-Next-Time-Start: 2026-10-11T00:00:00Z\r\n",
+        _ => "",
+    };
+
     responses.push((
         if scenario == "http-failure" { 400 } else { 200 },
-        "",
+        headers,
         body.to_string(),
     ));
     let (peer, http) = start_peer(responses).await;
@@ -1069,6 +1089,7 @@ async fn failed_requests_emit_no_partial_response(#[case] scenario: &str) {
         FinFeedDataClient::new(ClientId::from("FINFEED"), config(http), sender.into()).unwrap();
     client.connect().await.unwrap();
     receiver.try_recv().unwrap();
+    let senders = receiver.sender_strong_count();
 
     let date = if scenario.starts_with("bar") {
         "2020-10-11"
@@ -1148,12 +1169,11 @@ async fn failed_requests_emit_no_partial_response(#[case] scenario: &str) {
             .unwrap();
     }
 
-    peer.await.unwrap();
-    assert!(
-        time::timeout(Duration::from_millis(200), receiver.recv())
-            .await
-            .is_err()
-    );
+    time::timeout(Duration::from_secs(5), peer)
+        .await
+        .expect("test peer did not receive the expected requests")
+        .unwrap();
+    assert_request_silent(&mut receiver, senders).await;
     client.disconnect().await.unwrap();
     assert!(receiver.try_recv().is_err());
 }
@@ -1465,14 +1485,18 @@ async fn missing_instruments_invalid_windows_and_historical_books_fail_before_io
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
 async fn empty_daily_page_advances_and_point_window_retains_shared_timestamps() {
     let next_day = QUOTES.replace("2026-10-11", "2026-10-12");
-    let (peer, http) = start_peer(vec![
+    let replies = vec![
         (200, "", EXCHANGES.to_owned()),
         (200, "", MARKET.to_owned()),
-        (200, "", "[]".to_owned()),
+        (
+            200,
+            "X-Next-Time-Start: 2026-10-12T00:00:00Z\r\n",
+            "[]".to_owned(),
+        ),
         (200, "", next_day),
         (200, "", TRADES.to_owned()),
-    ])
-    .await;
+    ];
+    let (peer, http) = start_peer(replies).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut client =
         FinFeedDataClient::new(ClientId::from("FINFEED"), config(http), sender.into()).unwrap();
@@ -1530,14 +1554,14 @@ async fn empty_daily_page_advances_and_point_window_retains_shared_timestamps() 
             .lines()
             .next()
             .unwrap()
-            .contains("date=2026-10-11")
+            .contains("time_end=2026-10-12T01%3A00%3A00.0000000Z")
     );
     assert!(
         requests[3]
             .lines()
             .next()
             .unwrap()
-            .contains("date=2026-10-12")
+            .contains("time_end=2026-10-12T01%3A00%3A00.0000000Z")
     );
 }
 
@@ -2092,105 +2116,81 @@ async fn historical_books_preserve_correlation_bounds_and_reconnect_replay() {
     }
 }
 
-#[rstest]
-#[case(false)]
-#[case(true)]
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-async fn hourly_book_replay_preserves_handoff_and_rejects_overlap(#[case] overlap: bool) {
-    let rows: serde_json::Value = serde_json::from_str(REPLAY).unwrap();
-    let first = serde_json::Value::Array(rows.as_array().unwrap()[..10].to_vec());
-    let mut second = rows.clone();
-    for row in second.as_array_mut().unwrap() {
-        let time = row["time_exchange"]
-            .as_str()
-            .unwrap()
-            .replace("T00:", "T01:");
-        row["time_exchange"] = time.into();
-    }
-
-    if overlap {
-        second.as_array_mut().unwrap().insert(0, first[9].clone());
-    }
-
+async fn book_cursor_replay_matches_single_page_and_removes_the_captured_bid() {
+    const CAPTURE: &str = include_str!("../../test_data/book-history-hour-cursor.json");
+    let rows: Vec<Box<serde_json::value::RawValue>> = serde_json::from_str(CAPTURE).unwrap();
     let (peer, http) = start_peer(vec![
         (200, "", EXCHANGES.to_owned()),
         (200, "", MARKET.to_owned()),
-        (200, "", first.to_string()),
-        (200, "", second.to_string()),
+        (
+            200,
+            "X-Next-Time-Start: 2026-10-08T01:00:00Z\r\n",
+            serde_json::to_string(&rows[..3]).unwrap(),
+        ),
+        (200, "", serde_json::to_string(&rows[3..]).unwrap()),
+        (200, "", CAPTURE.to_owned()),
     ])
     .await;
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let mut client =
-        FinFeedDataClient::new(ClientId::from("FINFEED"), config(http), sender.into()).unwrap();
-    client.connect().await.unwrap();
-    receiver.try_recv().unwrap();
-    client
-        .request_book_deltas(RequestBookDeltas::new(
-            instrument_id(),
-            Some("2026-10-11T00:00:01.0000001Z".parse().unwrap()),
-            Some("2026-10-11T01:00:02.0000001Z".parse().unwrap()),
-            None,
-            None,
-            UUID4::new(),
-            UnixNanos::from(1),
-            None,
-        ))
-        .unwrap();
-    let requests = peer.await.unwrap();
+    let (mut client, mut receiver) =
+        connected_selection(http, vec![MARKET_ID.into()], 60_000).await;
+    let start = "2026-10-08T00:00:05Z".parse().unwrap();
+    let end = "2026-10-08T01:49:38.6796145Z".parse().unwrap();
+    let mut replies = Vec::new();
 
-    if overlap {
-        assert!(
-            time::timeout(Duration::from_millis(200), receiver.recv())
-                .await
-                .is_err()
-        );
-    } else {
-        let DataResponse::BookDeltas(value) = response(&mut receiver).await else {
-            panic!("expected book deltas")
+    for _ in 0..2 {
+        client
+            .request_book_deltas(RequestBookDeltas::new(
+                instrument_id(),
+                Some(start),
+                Some(end),
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from(1),
+                None,
+            ))
+            .unwrap();
+
+        let DataResponse::BookDeltas(result) = response(&mut receiver).await else {
+            panic!("expected book deltas");
         };
 
-        let mut book = OrderBook::new(instrument_id(), BookType::L2_MBP);
-        for delta in value.data.iter() {
-            book.apply_delta(delta).unwrap();
-        }
-
-        assert_eq!(
-            book.bids_as_map(None).into_iter().collect::<Vec<_>>(),
-            vec![
-                (
-                    "0.4".parse::<Decimal>().unwrap(),
-                    "5.25".parse::<Decimal>().unwrap()
-                ),
-                ("0.3".parse::<Decimal>().unwrap(), Decimal::from(5))
-            ]
-        );
-        assert_eq!(
-            book.asks_as_map(None).into_iter().collect::<Vec<_>>(),
-            vec![
-                ("0.65".parse::<Decimal>().unwrap(), Decimal::from(8)),
-                ("0.7".parse::<Decimal>().unwrap(), Decimal::from(7))
-            ]
-        );
-        assert_eq!(
-            value
-                .data
-                .iter()
-                .filter(|delta| delta.flags & RecordFlag::F_LAST as u8 != 0)
-                .count(),
-            6
-        );
+        replies.push(result.data);
     }
 
+    let mut book = OrderBook::new(instrument_id(), BookType::L2_MBP);
+    for delta in replies[0].iter() {
+        book.apply_delta(delta).unwrap();
+    }
+
+    assert_eq!(&*replies[0], &*replies[1]);
+    let last = replies[0].last().unwrap();
+    assert_eq!(last.action, BookAction::Delete);
+    assert_eq!(last.order.price, Price::from("0.0600"));
+    assert_eq!(last.order.size, Quantity::from("0.000000"));
+    assert_eq!(
+        last.ts_event,
+        "2026-10-08T01:49:38.6796144Z".parse::<UnixNanos>().unwrap()
+    );
+    assert_eq!(last.ts_init, UnixNanos::from(end));
+    assert!(book.bids_as_map(None).is_empty());
+    assert_eq!(
+        book.asks_as_map(None).into_iter().collect::<Vec<_>>(),
+        [(Decimal::new(72, 2), Decimal::from(6))]
+    );
+
     client.disconnect().await.unwrap();
-    assert!(receiver.try_recv().is_err());
-    assert_eq!(requests.len(), 4);
+    let requests = peer.await.unwrap();
+    assert_eq!(requests.len(), 5);
     assert!(requests[2].contains(
-        "time_start=2026-10-11T00%3A00%3A00.0000000Z&time_end=2026-10-11T01%3A00%3A00.0000000Z"
+        "time_start=2026-10-08T00%3A00%3A00.0000000Z&time_end=2026-10-08T02%3A00%3A00.0000000Z"
     ));
     assert!(requests[3].contains(
-        "time_start=2026-10-11T01%3A00%3A00.0000000Z&time_end=2026-10-11T02%3A00%3A00.0000000Z"
+        "time_start=2026-10-08T01%3A00%3A00.0000000Z&time_end=2026-10-08T02%3A00%3A00.0000000Z"
     ));
+    assert_eq!(requests[2].lines().next(), requests[4].lines().next());
 }
 
 #[rstest]
@@ -2287,30 +2287,30 @@ async fn complete_calendar_bars_use_the_full_window(
 #[case(true)]
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-async fn multi_month_history_crosses_empty_dates_and_keeps_earliest_records(#[case] trades: bool) {
+async fn multi_day_history_crosses_empty_hours_and_keeps_earliest_records(#[case] trades: bool) {
     let start: jiff::Timestamp = "2024-01-01T00:00:02Z".parse().unwrap();
-    let end: jiff::Timestamp = "2024-03-01T00:00:02Z".parse().unwrap();
-    let first_day = start.as_second().div_euclid(86_400);
-    let last_day = end.as_second().div_euclid(86_400);
-    let mut responses = vec![
+    let end: jiff::Timestamp = "2024-01-03T12:00:02Z".parse().unwrap();
+
+    let fixture = if trades { TRADES } else { QUOTES };
+    let responses = vec![
         (200, "", EXCHANGES.to_owned()),
         (200, "", MARKET.to_owned()),
+        (
+            200,
+            "X-Next-Time-Start: 2024-01-02T00:00:00Z\r\n",
+            fixture.replace("2026-10-11", "2024-01-01"),
+        ),
+        (
+            200,
+            "X-Next-Time-Start: 2024-01-03T12:00:00Z\r\n",
+            "[]".to_owned(),
+        ),
+        (
+            200,
+            "",
+            fixture.replace("2026-10-11T00:00", "2024-01-03T12:00"),
+        ),
     ];
-
-    for day in first_day..=last_day {
-        let body = if day == first_day || day == last_day {
-            let date = jiff::Timestamp::from_second(day * 86_400)
-                .unwrap()
-                .to_string();
-            let date = &date[..10];
-            if trades { TRADES } else { QUOTES }.replace("2026-10-11", date)
-        } else {
-            "[]".to_owned()
-        };
-
-        responses.push((200, "", body));
-    }
-
     let (peer, http) = start_peer(responses).await;
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut client =
@@ -2385,31 +2385,32 @@ async fn multi_month_history_crosses_empty_dates_and_keeps_earliest_records(#[ca
     };
 
     assert_eq!(times, vec![expected, expected]);
-    assert_eq!(requests.len(), 63);
+    assert_eq!(requests.len(), 5);
 
-    for (request, day) in requests[2..].iter().zip(first_day..=last_day) {
-        let date = jiff::Timestamp::from_second(day * 86_400)
-            .unwrap()
-            .to_string();
-        assert!(request.contains(&format!("date={}&limit=10000 HTTP/1.1", &date[..10])));
+    for (request, start) in requests[2..].iter().zip([
+        "2024-01-01T00%3A00",
+        "2024-01-02T00%3A00",
+        "2024-01-03T12%3A00",
+    ]) {
+        assert!(request.contains(&format!(
+            "time_start={start}%3A00.0000000Z&time_end=2024-01-03T13%3A00%3A00.0000000Z&limit=10000"
+        )));
     }
 }
 
 #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
 #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
-async fn oversized_history_preserves_allowance_for_a_smaller_request() {
+async fn exhausted_history_budget_discards_a_successful_first_page() {
     let (peer, mut http) = start_peer(vec![
         (200, "", EXCHANGES),
         (200, "", MARKET),
-        (200, "", QUOTES),
+        (200, "X-Next-Time-Start: 2026-10-11T01:00:00Z\r\n", QUOTES),
     ])
     .await;
-    http.attempt_budget = 4;
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-    let mut client =
-        FinFeedDataClient::new(ClientId::from("FINFEED"), config(http), sender.into()).unwrap();
-    client.connect().await.unwrap();
-    receiver.try_recv().unwrap();
+    http.attempt_budget = 3;
+    let (mut client, mut receiver) =
+        connected_selection(http, vec![MARKET_ID.into()], 60_000).await;
+    let senders = receiver.sender_strong_count();
     client
         .request_quotes(RequestQuotes::new(
             instrument_id(),
@@ -2422,35 +2423,409 @@ async fn oversized_history_preserves_allowance_for_a_smaller_request() {
             None,
         ))
         .unwrap();
-    let request_id = UUID4::new();
-    client
-        .request_quotes(RequestQuotes::new(
+
+    let requests = time::timeout(Duration::from_secs(5), peer)
+        .await
+        .expect("test peer did not receive the first history page request")
+        .unwrap();
+    assert_request_silent(&mut receiver, senders).await;
+    assert_eq!(requests.len(), 3);
+    assert!(requests[2].contains(
+        "time_start=2026-10-11T00%3A00%3A00.0000000Z&time_end=2027-10-11T01%3A00%3A00.0000000Z"
+    ));
+    client.disconnect().await.unwrap();
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn over_threshold_activity_pages_match_single_page_and_keep_ties(#[case] trades: bool) {
+    let rows: Vec<Box<serde_json::value::RawValue>> =
+        serde_json::from_str(if trades { TRADES } else { QUOTES }).unwrap();
+    let mut first = vec![&rows[0]; 10_000];
+    first.push(&rows[1]);
+    let second = [&rows[3], &rows[4]];
+    let mut combined = first.clone();
+    combined.extend(second);
+
+    let (peer, http) = start_peer(vec![
+        (
+            200,
+            "X-Next-Time-Start: 2026-10-11T01:00:00Z\r\n",
+            serde_json::to_string(&first).unwrap(),
+        ),
+        (200, "", serde_json::to_string(&second).unwrap()),
+        (200, "", serde_json::to_string(&combined).unwrap()),
+    ])
+    .await;
+    let loader = FinFeedDataLoader::with_http_config(Some("test-api-key".into()), http);
+    let market = serde_json::from_str(MARKET).unwrap();
+    loader
+        .add_instrument(parse_instrument(&market, 0.into()).unwrap())
+        .unwrap();
+    let start = "2026-10-11T00:00:00Z".parse().unwrap();
+    let end = "2026-10-11T01:00:06Z".parse().unwrap();
+
+    if trades {
+        let pages = loader
+            .request_trades(instrument_id(), start, end, None)
+            .await
+            .unwrap();
+        let full = loader
+            .request_trades(instrument_id(), start, end, None)
+            .await
+            .unwrap();
+        assert_eq!(pages, full);
+        assert_eq!(pages.len(), 10_003);
+        assert_eq!(
+            pages[10_000..]
+                .iter()
+                .map(|trade| trade.trade_id.as_str())
+                .collect::<Vec<_>>(),
+            ["trade-1", "trade-3", "trade-4"]
+        );
+    } else {
+        let pages = loader
+            .request_quotes(instrument_id(), start, end, None)
+            .await
+            .unwrap();
+        let full = loader
+            .request_quotes(instrument_id(), start, end, None)
+            .await
+            .unwrap();
+        assert_eq!(pages, full);
+        assert_eq!(pages.len(), 10_003);
+        assert_eq!(
+            pages[10_000..]
+                .iter()
+                .map(|quote| quote.bid_size)
+                .collect::<Vec<_>>(),
+            [
+                Quantity::from("3.000003"),
+                Quantity::from("7.000007"),
+                Quantity::from("9.000009")
+            ]
+        );
+    }
+
+    let requests = peer.await.unwrap();
+
+    let family = if trades { "trades" } else { "quotes" };
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0].contains(&format!("/history/{family}?time_start=2026-10-11T00%3A00%3A00.0000000Z&time_end=2026-10-11T02%3A00%3A00.0000000Z&limit=10000")));
+    assert!(requests[1].contains(&format!("/history/{family}?time_start=2026-10-11T01%3A00%3A00.0000000Z&time_end=2026-10-11T02%3A00%3A00.0000000Z&limit=10000")));
+    assert_eq!(requests[0].lines().next(), requests[2].lines().next());
+}
+
+#[rstest]
+#[case(200, "X-Next-Time-Start: 2026-10-11T01:00:00Z\r\n", "must advance")]
+#[case(200, "X-Next-Time-Start: 2026-10-11T00:00:00Z\r\n", "must advance")]
+#[case(200, "X-Next-Time-Start: 2026-10-11T02:00:00Z\r\n", "must advance")]
+#[case(
+    200,
+    "X-Next-Time-Start: 2026-10-11T01:00:00.0000001Z\r\n",
+    "invalid X-Next-Time-Start"
+)]
+#[case(
+    200,
+    "X-Next-Time-Start: 2026-10-11T01:01:00Z\r\n",
+    "invalid X-Next-Time-Start"
+)]
+#[case(200, "X-Next-Time-Start: invalid\r\n", "invalid X-Next-Time-Start")]
+#[case(200, "X-Next-Time-Start: \r\n", "invalid X-Next-Time-Start")]
+#[case(
+    200,
+    "X-Next-Time-Start: 2026-10-11T01:00:00Z\r\nX-Next-Time-Start: 2026-10-11T01:00:00Z\r\n",
+    "invalid X-Next-Time-Start"
+)]
+#[case(400, "X-Next-Time-Start: invalid\r\n", "FinFeed HTTP status 400")]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn failed_history_continuation_discards_preceding_rows(
+    #[case] status: u16,
+    #[case] headers: &'static str,
+    #[case] expected: &str,
+) {
+    let (peer, http) = start_peer(vec![
+        (200, "X-Next-Time-Start: 2026-10-11T01:00:00Z\r\n", TRADES),
+        (status, headers, TRADES),
+    ])
+    .await;
+    let loader = FinFeedDataLoader::with_http_config(Some("test-api-key".into()), http);
+    let market = serde_json::from_str(MARKET).unwrap();
+    loader
+        .add_instrument(parse_instrument(&market, 0.into()).unwrap())
+        .unwrap();
+
+    let error = loader
+        .request_trades(
             instrument_id(),
-            Some("2026-10-11T00:00:01Z".parse().unwrap()),
-            Some("2026-10-11T00:00:03Z".parse().unwrap()),
+            "2026-10-11T00:00:00Z".parse().unwrap(),
+            "2026-10-11T01:30:00Z".parse().unwrap(),
+            NonZeroUsize::new(1),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains(expected), "{error}");
+    assert_eq!(peer.await.unwrap().len(), 2);
+}
+
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn captured_subhour_quote_and_trade_rows_preserve_inclusive_native_bounds() {
+    let trade_rows = include_str!("../../test_data/trade-history-subhour.json");
+    let (peer, http) = start_peer(vec![
+        (
+            200,
+            "",
+            include_str!("../../test_data/quote-history-subhour.json"),
+        ),
+        (200, "", trade_rows),
+        (200, "", trade_rows),
+    ])
+    .await;
+    let loader = FinFeedDataLoader::with_http_config(Some("test-api-key".into()), http);
+    let market = serde_json::from_str(MARKET).unwrap();
+    loader
+        .add_instrument(parse_instrument(&market, 0.into()).unwrap())
+        .unwrap();
+
+    let quote_start = "2026-10-11T00:12:05.0676838Z".parse().unwrap();
+    let quote_end = "2026-10-11T00:17:14.6688513Z".parse().unwrap();
+    let quotes = loader
+        .request_quotes(instrument_id(), quote_start, quote_end, None)
+        .await
+        .unwrap();
+    let trade_start = "2026-10-11T00:06:58.5175898Z".parse().unwrap();
+    let trade_end = "2026-10-11T00:34:17.1503644Z".parse().unwrap();
+    let trade_event = "2026-10-11T00:34:17.1503643Z".parse().unwrap();
+    let trades = loader
+        .request_trades(instrument_id(), trade_start, trade_end, None)
+        .await
+        .unwrap();
+    let before_processing = loader
+        .request_trades(instrument_id(), trade_start, trade_event, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        quotes,
+        [
+            QuoteTick::new_checked(
+                instrument_id(),
+                Price::from("0.8700"),
+                Price::from("0.9000"),
+                Quantity::from("160.000000"),
+                Quantity::from("240.000000"),
+                quote_start,
+                quote_start
+            )
+            .unwrap(),
+            QuoteTick::new_checked(
+                instrument_id(),
+                Price::from("0.8700"),
+                Price::from("0.9000"),
+                Quantity::from("160.000000"),
+                Quantity::from("260.000000"),
+                "2026-10-11T00:17:14.6688512Z".parse().unwrap(),
+                quote_end
+            )
+            .unwrap(),
+        ]
+    );
+    assert_eq!(
+        trades,
+        [
+            TradeTick::new_checked(
+                instrument_id(),
+                Price::from("0.1000"),
+                Quantity::from("28.260000"),
+                AggressorSide::NoAggressor,
+                TradeId::from("00000000-0000-4000-8000-000000000002"),
+                trade_start,
+                trade_start
+            )
+            .unwrap(),
+            TradeTick::new_checked(
+                instrument_id(),
+                Price::from("0.1000"),
+                Quantity::from("67.720000"),
+                AggressorSide::NoAggressor,
+                TradeId::from("00000000-0000-4000-8000-000000000003"),
+                trade_event,
+                trade_end
+            )
+            .unwrap(),
+        ]
+    );
+    assert_eq!(before_processing, trades[..1]);
+
+    let requests = peer.await.unwrap();
+    for (request, family) in requests.iter().zip(["quotes", "trades", "trades"]) {
+        assert!(request.contains(&format!("/history/{family}?time_start=2026-10-11T00%3A00%3A00.0000000Z&time_end=2026-10-11T01%3A00%3A00.0000000Z&limit=10000")));
+    }
+
+    assert_eq!(requests.len(), 3);
+}
+
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn short_bar_pages_continue_before_the_local_limit() {
+    let rows: serde_json::Value = serde_json::from_str(BARS).unwrap();
+    let source = rows.as_array().unwrap();
+    let (peer, http) = start_peer(vec![
+        (200, "", EXCHANGES.to_owned()),
+        (200, "", MARKET.to_owned()),
+        (
+            200,
+            "",
+            include_str!("../../test_data/periods.json").to_owned(),
+        ),
+        (200, "", serde_json::to_string(&source[..2]).unwrap()),
+        (200, "", serde_json::to_string(&source[2..]).unwrap()),
+        (200, "", "[]".to_owned()),
+    ])
+    .await;
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut client =
+        FinFeedDataClient::new(ClientId::from("FINFEED"), config(http), sender.into()).unwrap();
+    client.connect().await.unwrap();
+    receiver.try_recv().unwrap();
+    let bar_type = BarType::from(format!("{}-1-MINUTE-LAST-EXTERNAL", instrument_id()).as_str());
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            Some("2020-10-11T00:00:00Z".parse().unwrap()),
+            Some("2020-10-11T00:05:00Z".parse().unwrap()),
             NonZeroUsize::new(1),
             None,
-            request_id,
-            UnixNanos::from(8),
+            UUID4::new(),
+            UnixNanos::from(7),
             None,
         ))
         .unwrap();
 
-    let DataResponse::Quotes(result) = response(&mut receiver).await else {
-        panic!("expected smaller quote request")
+    let DataResponse::Bars(result) = response(&mut receiver).await else {
+        panic!("expected bars")
     };
 
-    assert_eq!(result.correlation_id, request_id);
-    assert_eq!(result.data.len(), 1);
-    let requests = peer.await.unwrap();
-    assert!(
-        time::timeout(Duration::from_millis(200), receiver.recv())
-            .await
-            .is_err()
-    );
     client.disconnect().await.unwrap();
+    let requests = peer.await.unwrap();
+    let end = "2020-10-11T00:01:00Z".parse().unwrap();
+    let expected = Bar::new_checked(
+        bar_type,
+        Price::from("0.2000"),
+        Price::from("0.4000"),
+        Price::from("0.1000"),
+        Price::from("0.3000"),
+        Quantity::from("12.345678"),
+        end,
+        end,
+    )
+    .unwrap();
+    assert_eq!(&*result.data, &[expected]);
+    assert_eq!(requests.len(), 6);
+    assert!(requests[4].contains("time_start=2020-10-11T00%3A02%3A00.0000000Z"));
+    assert!(requests[5].contains("time_start=2020-10-11T00%3A03%3A00.0000000Z"));
+    assert!(
+        requests[3..]
+            .iter()
+            .all(|request| request
+                .contains("time_end=2020-10-11T00%3A05%3A00.0000000Z&limit=100000"))
+    );
+}
 
-    assert_eq!(requests.len(), 3);
-    assert!(requests[2].contains("date=2026-10-11&limit=10000 HTTP/1.1"));
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn bar_subtick_bounds_expand_wire_selectors_without_emitting_partial_periods() {
+    let (peer, http) = start_peer(vec![
+        (200, "", EXCHANGES),
+        (200, "", MARKET),
+        (200, "", include_str!("../../test_data/periods.json")),
+        (200, "", BARS),
+    ])
+    .await;
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut client = FinFeedDataClient::new(
+        ClientId::from("FINFEED"),
+        config(http.clone()),
+        sender.into(),
+    )
+    .unwrap();
+    client.connect().await.unwrap();
+    receiver.try_recv().unwrap();
+    let bar_type = BarType::from(format!("{}-1-MINUTE-LAST-EXTERNAL", instrument_id()).as_str());
+    let start = "2020-10-11T00:00:00.000000001Z".parse().unwrap();
+    let end = "2020-10-11T00:02:59.999999999Z".parse().unwrap();
+    client
+        .request_bars(RequestBars::new(
+            bar_type,
+            Some(start),
+            Some(end),
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(7),
+            None,
+        ))
+        .unwrap();
+
+    let DataResponse::Bars(result) = response(&mut receiver).await else {
+        panic!("expected bars")
+    };
+
+    client.disconnect().await.unwrap();
+    let requests = time::timeout(Duration::from_secs(3), peer)
+        .await
+        .expect("FinFeed test peer did not receive the expected requests")
+        .unwrap();
+    let close = "2020-10-11T00:02:00Z".parse().unwrap();
+    let expected = Bar::new_checked(
+        bar_type,
+        Price::from("0.2000"),
+        Price::from("0.4000"),
+        Price::from("0.1000"),
+        Price::from("0.3000"),
+        Quantity::from("12.345678"),
+        close,
+        close,
+    )
+    .unwrap();
+
+    assert_eq!(&*result.data, &[expected]);
+    assert_eq!(
+        result.start,
+        nautilus_core::datetime::datetime_to_unix_nanos(Some(start))
+    );
+    assert_eq!(
+        result.end,
+        nautilus_core::datetime::datetime_to_unix_nanos(Some(end))
+    );
+    assert_eq!(requests.len(), 4);
+    assert_request(
+        &requests[3],
+        &format!(
+            "/v1/ohlcv/POLYMARKET/{MARKET_ID}/history?period_id=1MIN&time_start=2020-10-11T00%3A00%3A00.0000000Z&time_end=2020-10-11T00%3A03%3A00.0000000Z&limit=100000"
+        ),
+        &http,
+    );
+}
+
+async fn assert_request_silent(
+    receiver: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    senders: usize,
+) {
+    // The request releases its sender only after parsing and publication finish
+    time::timeout(Duration::from_secs(5), async {
+        while receiver.sender_strong_count() != senders {
+            time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("request did not finish");
+
     assert!(receiver.try_recv().is_err());
 }

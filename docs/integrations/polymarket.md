@@ -171,7 +171,7 @@ only when the funding wallet is the signer (`PolymarketSignatureType::Eoa`). Fun
 `POLYMARKET_PK`, and run:
 
 ```bash
-cargo run -p nautilus-polymarket --bin polymarket-set-allowances
+cargo run -p nautilus-polymarket --features allowances --bin polymarket-set-allowances
 ```
 
 The command grants maximum pUSD and CTF approvals to the CTF Exchange, Neg Risk CTF Exchange, and
@@ -207,7 +207,7 @@ restarting; a restart does not cancel a signed batch.
 The allowance command accepts an explicit pUSD limit:
 
 ```bash
-cargo run -p nautilus-polymarket --bin polymarket-set-allowances -- --v2-pusd-limit 5
+cargo run -p nautilus-polymarket --features allowances --bin polymarket-set-allowances -- --v2-pusd-limit 5
 ```
 
 With `POLYMARKET_FUNDER` different from the signer address, this mode attempts submission from a verified Deposit
@@ -217,9 +217,10 @@ Callers can also use `PolymarketPositionClient::approve_v2_trading` in Rust or
 `PolymarketPositionClient.approve_v2_trading` in Python; both use the same blocked Deposit Wallet route.
 The explicit limit is in pUSD and includes fees. These approvals grant neither `Router` nor
 `AutoRedeemer` permission.
-BUY fills and fees consume this allowance. Calling approval again replaces the remaining limit;
-it does not add to it. The adapter sizes market BUYs against the pUSD balance, not the allowance.
-Refresh and check the remaining allowance before trading; an exhausted limit causes venue rejection.
+BUY fills and fees consume this allowance. Calling approval again replaces the remaining limit.
+The adapter uses available pUSD to size market BUYs and leaves room for taker fees. Refresh and
+check the remaining allowance before trading. The venue rejects orders that exceed the allowance.
+See [Balance calculation](#balance-calculation).
 [AutoRedeemer permission](https://docs.polymarket.com/migrate/polymarket-v2/contract-integrations#enable-v2-automatic-redemption)
 is optional, does not schedule redemption, and is not required to trade.
 
@@ -288,6 +289,8 @@ Locks release through either path:
 - Fills first applied from terminal REST evidence, including confirmed fill reports: this evidence is
   admitted only after confirmation.
 - Reconciled fills more than 15 seconds older than the snapshot, or received before any snapshot.
+- Fills that reconciliation infers from an order or position report: their generated trade IDs never match a
+  venue confirmation.
 
 #### Refresh timing
 
@@ -295,8 +298,8 @@ Locks release through either path:
   precedes startup reconciliation; discovered orders affect the next refresh.
 - **Order events**: Core order events, including reconciled events, update reservations and unsettled spend.
   Account balances change only on refresh, not on each event.
-- **Triggers**: Refreshes run at connect, on account queries, after finalized trade updates, and on user
-  WebSocket reconnect. They do not request open orders.
+- **Triggers**: Refreshes run at connect, on account queries, after finalized trade updates or user
+  `auto_redeem` events, and on user WebSocket reconnect. They do not request open orders.
 - **Reconnect and reset**: Transport reconnect preserves unsettled BUY spend; reset clears it.
 - **Response ordering**: The adapter discards responses superseded by a newer refresh or invalidated by an
   execution-client reconnect or reset. A user WebSocket reconnect retains in-flight refreshes;
@@ -315,6 +318,8 @@ Timing effects include:
   unsettled spend remains open.
 - **REST confirmations**: A confirmation inside the drain window can report terminal REST BUY spend as free
   until a later refresh.
+- **Inferred fills**: Spend from an inferred BUY fill that the venue total still includes shows as free until
+  the total drains.
 - **Queued fills**: A refresh applied before a queued fill is processed can leave it locked after the
   total has already drained.
 
@@ -562,6 +567,34 @@ with verified binary or negative-risk position IDs. Callers do not supply contra
 - **V2 redemption**: `redeem_position(condition_id, outcome_index, amount)` redeems an explicit positive
   share amount exactly representable at six decimal places, with no rounding. The index is the position
   ID's final byte (`0` or `1`), independent of CLOB token-array order. The CTF redeem-both call refuses V2.
+
+`redeem_positions_batch(condition_ids)` prepares a nonempty list of CTF conditions and attempts one
+ordered wallet submission. Standard and negative-risk conditions can share a batch. Order and duplicates
+are preserved; callers choose the batch size and deduplication policy. No supported numerical maximum is
+established. A preparation error submits nothing and logs the failing condition and zero-based index at
+WARN, while returning the original error. A V2 condition prevents the entire submission.
+Replace the illustrative condition IDs below with actual CTF market IDs.
+
+```rust tab="Rust"
+let condition_a = "0x1111111111111111111111111111111111111111111111111111111111111111";
+let condition_b = "0x2222222222222222222222222222222222222222222222222222222222222222";
+let transaction = client.redeem_positions_batch(&[condition_a, condition_b]).await?;
+let outcome = transaction.wait().await?;
+```
+
+```python tab="Python"
+condition_a = "0x" + "11" * 32
+condition_b = "0x" + "22" * 32
+transaction = await client.redeem_positions_batch([condition_a, condition_b])
+outcome = await transaction.wait()
+```
+
+The handle reports one Relayer outcome for the batch. Subcall rollback depends on the effective wallet
+implementation; verify its behavior and Relayer acceptance before relying on a batch size or atomicity.
+Existing [submission coordination](#submission-coordination) applies, including blockage after rejected
+or uncertain submissions. Reducing the batch size does not make resubmission safe. Retain all per-call
+intent records for the wallet/nonce when [recovering a submission](#recover-an-unknown-submission);
+these logs are not a durable journal.
 
 Split spends the specified pUSD amount and creates that amount of each outcome. Merge consumes the specified
 amount of each outcome and returns pUSD. V2 redemption burns only the selected outcome amount and returns
@@ -943,12 +976,12 @@ share minimum before and after cancellation. See [Order modification](#order-mod
 | Bracket/OCO orders | -              | *Not supported by Polymarket.*                          |
 | Iceberg orders     | -              | *Not supported by Polymarket.*                          |
 
-#### Order modification
+### Order modification
 
 Polymarket has no in-place modify endpoint. The execution client cancels the current venue order,
 reconciles its final confirmed fills, and signs a replacement for the remaining quantity.
 
-##### Replacement quantity and identity
+#### Replacement quantity and identity
 
 `ModifyOrder.quantity` sets the absolute target for the logical order, not the replacement leg.
 The replacement keeps the `ClientOrderId` and receives a new `VenueOrderId`.
@@ -956,7 +989,7 @@ The replacement keeps the `ClientOrderId` and receives a new `VenueOrderId`.
 The logical quantity uses the exact signed base quantity after venue precision normalization,
 so it can be slightly lower than the requested target.
 
-##### Size checks
+#### Size checks
 
 Before canceling, the adapter subtracts filled quantity and quantity voided without reopening from
 the target. A replacement below 0.01 shares produces `OrderModifyDenied`.
@@ -978,7 +1011,7 @@ Fills during cancellation can leave an undersized remainder. The adapter does no
 produces `OrderModifyRejected` after cancellation. These failures are rejections because the cancel leg
 was already sent.
 
-##### Ambiguous outcomes
+#### Ambiguous outcomes
 
 The adapter submits no replacement unless the cancel response, canceled order state, and confirmed
 trade totals agree.
@@ -1193,7 +1226,7 @@ For an unknown outcome, the adapter:
 - Defers a pending cancel until the expected venue order ID is known.
 - Registers fill tracking under that venue order ID.
 
-##### Order and trade reads
+**Order and trade reads**:
 
 The adapter reads the order and its trades from REST, retrying with backoff capped at 30 seconds
 until the venue state is known. Terminal trades apply through the settlement records first, then the
@@ -1204,12 +1237,12 @@ provisional or while confirmed trades do not yet cover the venue's matched quant
 They apply venue trade IDs directly, so buffered WebSocket trades and the later submit response do
 not repeat acceptance or count the same fill twice.
 
-##### Report gating
+**Report gating**:
 
 Reports that cover the order or its instrument fail until that read applies or reading stops, so
 reconciliation does not infer fills from partial venue state.
 
-##### Read timeout
+**Read timeout**:
 
 Reading stops after 10 minutes without applying the venue state. The adapter logs a warning, lifts
 the report gate, and leaves the order `Submitted`.
@@ -1254,43 +1287,52 @@ settlement report gate.
 | Bracket orders     | -              | *Not supported by Polymarket*.                                            |
 | Conditional orders | -              | *Not supported by Polymarket*.                                            |
 
-### Precision limits
+## Precision limits
 
 Polymarket enforces different precision constraints based on tick size and `orderType`.
 Every Polymarket `BinaryOption` uses a canonical `price_precision` of 4, independent of its active
-tick size. The instrument's `price_increment` carries the active tick, and order signing derives
-the venue tick decimals from that increment.
+tick size. Limit order signing uses the instrument's `price_increment`. Market order signing uses
+the tick from the same book snapshot that sets the crossing price and derives amount precision
+from that tick. The adapter denies the order if the snapshot has no tick.
 
 Binary option instruments typically support up to six decimal places for amounts with a 0.0001 tick size.
 The signing rules also depend on the venue order type.
 
-#### Market order types: FAK and FOK
+### Market order types: FAK and FOK
 
 The direct maker amount is limited to **two decimal places**. The computed taker amount uses the market tick
 decimals plus two size decimals. A limit order submitted with `FAK` or `FOK` must also satisfy this stricter
 market-order amount validation. The venue rejects values that are valid for a resting order but not for that
 market-order type.
 
-##### Base-sized limit BUY orders
+#### Base-sized limit BUY orders
 
 `quantity` is the nominal share quantity at the limit price. With `FAK` or `FOK`, Polymarket spends
 a pUSD maker budget, so price improvement can return more shares.
 
 When `quantity * price` is not an exact cent amount, the adapter truncates that budget to two
-decimal places. It signs the share quantity derived from that budget, rounded up to the market
-amount precision, so the signed ratio does not exceed the limit price. It updates the local order
-to that signed quantity before posting. This applies to single and batch submissions.
+decimal places. It signs the share quantity derived from that budget, rounded down to the market
+amount precision, so the order can match at the limit price. It updates the local order to that
+signed quantity before posting. This applies to single and batch submissions.
+
+For example, buying 75.82 shares at 0.999 signs a 75.74 pUSD budget and 75.81581 shares. Rounding
+the shares up to 75.81582 would put the signed price below 0.999 and prevent matching at that price.
+
+For both these immediate BUYs and market BUYs, the signed amount ratio must remain strictly below
+the limit plus 0.0001, the finest supported tick. This prevents matching at a higher legal price even
+if the market tick becomes finer after signing. The adapter blocks unsafe orders before signing. Immediate
+limit BUYs emit `OrderSubmitted` followed by `OrderRejected`; market BUYs emit `OrderDenied`.
 
 A later fill can still raise the quantity to the actual matched size. A budget that truncates to
 zero is denied before signing.
 
-##### Collateral-sized limit BUY orders
+#### Collateral-sized limit BUY orders
 
 The adapter truncates the direct maker amount to cents. The computed share amount uses the market tick
 decimals plus two size decimals. The signed integer amounts must preserve the requested limit price
 exactly after this quantization.
 
-#### Resting limit order types: GTC and GTD
+### Resting limit order types: GTC and GTD
 
 Resting orders allow more flexible precision based on market tick size.
 
@@ -1338,17 +1380,38 @@ adapter treats the change as a book epoch transition:
 1. Drop the local order book for the instrument.
 1. Gate incremental `price_change` book deltas on a fresh snapshot and request recovery.
 1. Resubscribe the market until the venue replays a snapshot.
-1. Reseed the book from the snapshot and resume normal processing.
+1. Reseed the book from the snapshot and resume normal processing. A replacement snapshot's
+   prices must fit the new grid. If it reports a tick, that tick must match. Otherwise the
+   snapshot must be no older than the tick change. When the adapter discards the baseline, including
+   on reconnect or delta unsubscription, it checks the next snapshot against the same grid.
+   After reseeding, it still rejects off-grid frames at the replacement snapshot's venue timestamp
+   until it publishes a newer book update.
 
 Trade ticks and the instrument update flow through unchanged. Quote handling follows
 `drop_quotes_missing_side`: when enabled, quote ticks require both bid and ask prices. When disabled, missing
 sides use Polymarket boundary prices with zero size. The adapter can keep quotes flowing during the gap by
-reading `best_bid` and `best_ask` from each `price_change`.
+reading `best_bid` and `best_ask` from each `price_change`. During the grid check, reported quote
+prices must fit the new grid and bounds. Quotes are serialized with tick publication, so a quote
+published after the instrument update uses the new bounds.
 
-Gamma instrument data supplies the active tick until the first `tick_size_change` for that token.
-The WebSocket tick then remains authoritative across later Gamma refreshes and instrument requests.
-The adapter ignores older tick-size events by venue timestamp. A data-client reset starts a new
-generation and allows Gamma to supply each token's tick again.
+Gamma supplies the initial tick for a new instrument. Once the adapter caches the instrument,
+Gamma refreshes keep its current tick while other market metadata can change. A WebSocket
+`tick_size_change` updates the tick immediately. The adapter ignores older events by venue timestamp.
+
+A token can change grids before its first subscription or during a disconnect. If Gamma keeps
+reporting the same different tick for 10 minutes, the next live refresh checks the token against
+the CLOB `GET /book` endpoint. When the book reports the same tick as Gamma and is at least as
+recent as the last known tick change, the adapter publishes the recovered tick. It requests a fresh
+snapshot for an active book and also checks the first snapshot if the book subscribes later.
+The adapter ignores tick changes at or before the CLOB book's venue timestamp and rejects
+snapshots older than that timestamp. A different tick, stale reply, or failed lookup keeps the
+cached tick and starts another 10-minute wait.
+A WebSocket tick update or a Gamma refresh that reports the cached tick clears the pending check.
+Bulk requests can return the cached tick while a CLOB check is pending. Filters see the same tick
+that the adapter publishes.
+
+A data-client reset starts a new generation. The next connect fetches the configured instruments from
+Gamma again, so each token's initial tick reflects the current market rather than the original load.
 
 ## Trades
 
@@ -1416,14 +1479,54 @@ owners. Before logging or exporting fills, select only needed fields or redact t
 including those inside nested JSON.
 :::
 
+#### Settlement admission and evidence
+
+Valid maker fills for orders submitted in the current uninterrupted user-stream session can apply
+before terminal REST confirmation. [RFC #4876](https://github.com/nautechsystems/nautilus_trader/issues/4876)
+defines the settlement contract:
+
+- **Complete maker trades**: Admission on both transports requires positive quantities on distinct
+  maker orders whose sum equals the trade size. Invalid stream payloads apply no legs and quarantine
+  the trade until targeted terminal REST evidence passes the same check.
+- **Scoped and failed evidence**: For maker-side trades, order-scoped reports validate only the selected
+  owned legs and retain the provider-completeness assumption. `FAILED` evidence validates identity
+  without fill economics. Existing [settlement faults](#settlement-faults) still apply to omitted local fills.
+- **Unbound declines**: A declined fill or void without a bound settlement leg logs an error without
+  faulting the client. Core reconciliation and duplicate [applied unbound fills](#unbound-fills) can
+  produce these declines. This preserves cancellations and unrelated settlement corrections;
+  bound declined effects retain their trade fault policy.
+
+**Provider evidence**: In the [16 November CTF captures](https://github.com/nautechsystems/nautilus_trader/issues/4876#issuecomment-6916171699),
+two trades each include two owned maker orders and other participants. REST and user-stream messages
+contain the same maker sets, and matched quantities sum to the trade size. Earlier sampled REST legs
+also agree with on-chain events. For three sampled trades, participating credentials return the trade,
+while authenticated non-participating credentials return an empty success; an account filter does not
+widen access. This supports the [trades API's authenticated-user scope](https://docs.polymarket.com/api-reference/trade/get-trades).
+
+**Remaining limits**:
+
+- **Completeness**: The quantity check assumes the provider reports the trade-wide size and each
+  participant's matched amount accurately. Protocol V2, negative-risk markets, owned legs on both
+  outcomes, partially filled owned legs, and multi-bucket trades remain unverified by these captures.
+  REST alone does not prove completeness. Invalid REST evidence leaves the trade
+  [quarantined](#failed-trades-and-rest-resolution).
+- **Fee authority**: Historical fees need a match-time schedule or actual charged amount, supported by
+  fee-bearing executions and attributable balance changes. The sampled maker trades establish neither
+  historical nor first-admission taker fee authority. See [Fee basis across instrument updates](#fee-basis-across-instrument-updates).
+
+Dedicated settlement signals and metrics remain deferred pending a concrete consumer. Share sanitized
+evidence for unsampled cases or historical fees in the RFC. Identify the market protocol and trade
+status, remove credentials, and preserve ownership relationships with consistent aliases. Existing
+captures and read-only queries suffice; no new trades are requested.
+
 #### Failed trades and REST resolution
 
 A WebSocket `FAILED` update never voids a fill by itself. The adapter quarantines a trade and reads
 it by ID from the authenticated REST trades endpoint (`GET /data/trades`) when:
 
 - The WebSocket reports `FAILED`.
-- WebSocket evidence contradicts a fill the engine has not applied, such as changed fill values or a
-  missing owned order.
+- WebSocket evidence contradicts retained original venue evidence, including after the engine applies
+  a fill, such as changed fill values or a missing owned order.
 - A trade message fails validation.
 
 The first read starts immediately. Until REST returns a terminal status, the adapter retries after
@@ -1435,22 +1538,29 @@ with the same trade ID cannot release quarantine, even with status `CONFIRMED`.
 An invalid commission emits no fallback fill and applies no owned leg. Apply the Polymarket exception in
 [TC-E89](../developer_guide/spec_exec_testing.md#tc-e89-websocket-commission-failure) when testing recovery.
 
-The first terminal REST result is final. Another REST read starts for a contradictory WebSocket status or new
-or changed evidence for fills the engine has not applied. It never reverses the first result.
+The first terminal REST result is final. Another REST read starts for a contradictory WebSocket status or
+conflicting retained original venue evidence, including after application. Reconstructed and report-routed
+legs do not receive that stream comparison. A later read never reverses the first terminal result.
 
-##### REST `FAILED` result
+**REST `FAILED` result**:
 
 The adapter emits one `OrderFillVoided` for each fill the engine applied, including a fill the engine
 applies after the result arrives, and refreshes the account. Fills the adapter had not yet emitted
 are never emitted. The correction does not relist the failed quantity, but it preserves any
 maker-order remainder that was already working. An execution-complete order becomes `VOIDED`.
 
-##### REST `CONFIRMED` result
+**REST `CONFIRMED` result**:
 
 The adapter emits any of the account's fills that the engine has not applied, using the REST trade
 values, and refreshes the account.
 
 #### Reconnects and restarts
+
+Cached venue-leg fills are restored at the instrument's size precision, not the precision
+of the submitted quantity. An integer-sized order such as `5` can therefore retain a
+`0.200000` partial fill across restart, including after cancellation. Targeted order
+reconciliation uses the same precision. Recovery still rejects quantities that cannot be
+represented exactly; it does not round or rewrite persisted orders or fills.
 
 A provisional status applies a fill only when the trade and all of the account's orders in it
 belong to the current uninterrupted WebSocket session. The stream does not replay updates missed
@@ -1495,7 +1605,7 @@ A trade enters a hard fault when its venue outcome and the engine's state cannot
 - REST `CONFIRMED` values contradict an applied fill, or the terminal REST result omits one of the
   account's fills that the engine applied.
 
-##### Fills and reconciliation
+**Fills and reconciliation**:
 
 A hard-faulted trade admits no further fills or voids, except the one void owed for a fill applied
 after REST reported `FAILED`. The adapter logs the fault at error level, refreshes the account, and
@@ -1504,7 +1614,7 @@ client resets or the node restarts.
 
 The adapter publishes no dedicated quarantine or settlement-fault event or metric.
 
-##### Submissions
+**Submissions**:
 
 A hard fault blocks new single and batch orders and cancel-replace modifications for the account.
 The client stays connected for cancellations, account refreshes, and required correction voids.
@@ -1515,14 +1625,14 @@ old order canceled without a replacement. In-flight requests can still complete;
 outcomes require reconciliation. The block survives reconnects and stop/start. Reset the client or
 restart the node to clear it.
 
-##### Quantity and cancellation
+**Quantity and cancellation**:
 
-A hard fault withholds the quantity normalization and FAK remainder cancellation that confirmation would
-authorize, including the fully matched `associate_trades` update. The confirmed venue outcome stays in place,
-and an applied fill keeps its quantity, price, and commission apart from that owed void. A cancellation,
-expiry, or rejection that the venue reports still applies. One inferred from a `MATCHED` underfill does not.
+A hard fault withholds the terminal quantity normalization and FAK remainder cancellation that
+confirmation would authorize. The confirmed venue outcome stays in place, and an applied fill keeps
+its quantity, price, and commission apart from that owed void. A cancellation, expiry, or rejection
+that the venue reports still applies. One inferred from a `MATCHED` underfill does not.
 
-##### Settlement records
+**Settlement records**:
 
 The adapter keeps settlement records and unbound legs for the lifetime of the execution client. Adding
 an entry beyond the combined limit of 100,000 entries after connect faults the client closed: it reports
@@ -1616,6 +1726,7 @@ During provider or historical loading, a fee-enabled market with a missing or ze
 The adapter logs a warning unless `feeType` is `zero_fees`.
 Runtime automatic instrument loading also uses zero for a missing or zero rate, but does not log this warning.
 The CLOB `/fee-rate` response's `base_fee` is a legacy base fee and does not supply the effective taker rate.
+A zero estimate can therefore mean the effective rate was unavailable.
 
 The adapter reads each instrument's `fee_schedule` and applies its `rate` and `exponent` as:
 
@@ -1623,9 +1734,21 @@ The adapter reads each instrument's `fee_schedule` and applies its `rate` and `e
 platform fee = shares * rate * (price * (1 - price)) ^ exponent
 ```
 
-The current public schedule uses exponent `1`, which is Polymarket's published
+The public schedule uses exponent `1`, which is Polymarket's published
 `C * feeRate * p * (1 - p)` formula. Platform fees peak at `p = 0.50`, decrease
 symmetrically toward the extremes, and apply only to taker fills.
+
+Polymarket schedules changes to DeFi taker fee coefficients and taker rebate tiers for
+November 20, 2026 at 23:59 UTC. Maker rebate tiers replace daily market-wide pools at the same
+time. The taker fee formula stays the same.
+See the [November fee and rebate changes](https://docs.polymarket.com/programs/fee-and-rebate-changes-november-2026).
+
+Quote-quantity market buys and newly admitted taker fills can use the prior coefficient while
+the adapter holds stale instrument metadata. See [Periodic instrument refresh](#periodic-instrument-refresh)
+for refresh coverage and [Fee basis across instrument updates](#fee-basis-across-instrument-updates)
+for retained fills.
+
+The table shows the published schedule before that change.
 
 | Category        | Taker `feeRate` | Maker `feeRate` | Maker rebate |
 | --------------- | --------------- | --------------- | ------------ |
@@ -1640,6 +1763,8 @@ symmetrically toward the extremes, and apply only to taker fills.
 | Mentions        | 0.04            | 0               | 25%          |
 | Tech            | 0.04            | 0               | 25%          |
 | Geopolitics     | 0               | 0               | -            |
+
+### Builder code attribution
 
 Every order signed by the adapter carries the hard-coded Nautilus builder code. Its builder fee
 rate is fixed at zero and is not configurable.
@@ -1707,11 +1832,16 @@ recreate its quantity without the Polymarket commission.
 
 ### Backtest fee model
 
-Use `PolymarketFeeModel` for backtests that include taker fees and maker rebates. The model reads `rate`,
-`rebateRate`, `exponent`, and `takerOnly` from each binary option instrument's `fee_schedule`. It requires a
-maker or taker liquidity side, a fill price in `[0, 1]`, and a taker-only schedule with exponent `1`.
-Unsupported instruments and invalid inputs return an error. An instrument without a fee schedule produces zero
-commission.
+Use `PolymarketFeeModel` to estimate taker fees before rebates and maker rebates under the daily pool
+program. The model reads `rate`, `rebateRate`, `exponent`, and `takerOnly` from each binary option
+instrument's `fee_schedule`. It requires a maker or taker liquidity side, a fill price in `[0, 1]`, and
+a taker-only schedule with exponent `1`. Unsupported instruments and invalid inputs return an error.
+An instrument without a fee schedule produces zero commission.
+
+`PolymarketDataLoader` reads the Gamma fee schedule at instrument load time. The date range passed to
+`load_trades` filters trades independently of that schedule. The fee model uses the attached rate
+for both taker fees and maker rebate estimates. Use the instrument schedule in effect for each simulated
+period, including replays that fall entirely before or after the cutover.
 
 ```rust tab="Rust"
 use nautilus_execution::models::fee::FeeModelHandle;
@@ -1737,9 +1867,13 @@ For maker fills, `fee_equivalent` is the platform fee formula above using the sc
 Polymarket's daily pool allocation because a backtest does not know the total fee equivalent from
 other makers in that market.
 
-Live maker fills have zero commission. Polymarket pays the actual pUSD rebate separately each day. The model
-does not represent that payment as a separate event, and it does not model competition between makers, daily
-aggregation, or the minimum payout threshold. See Polymarket's
+The provider and historical loader supply the category-based maker rebate rates shown above.
+The announced maker and taker rebate tiers use separate 30-day weighted volumes for each account. Both
+account-level rebate programs require separate modeling.
+
+Live maker fills have zero commission. Under the pool program, Polymarket pays the pUSD rebate
+separately each day. The model does not represent that payment as a separate event, and it does not
+model competition between makers, daily aggregation, or the minimum payout threshold. See Polymarket's
 [Maker Rebates Program](https://docs.polymarket.com/programs/maker-rebates) for the venue formula.
 
 ## Reconciliation
@@ -1847,24 +1981,22 @@ Periodic open-order checks are disabled by default (`open_check_interval_secs=No
 these checks on the node's `LiveExecutionEngineConfig`, separately from the Polymarket client.
 Startup reconciliation and WebSocket processing do not depend on enabling this timer.
 
-With the default `open_check_open_only=True`, absence from an open-order response does **not**
-advance the missing-order retry counter or close a cached order. An open-only response can omit
-an order that has just filled or been canceled. Enabling the interval alone therefore does not
-resolve every venue-side cancellation missed by the WebSocket.
+With the default `open_check_open_only=True`, eligible misses from successful bulk reports advance the
+missing-order retry counter. Orders still owned by in-flight recovery are skipped. After timeout restores
+an order's prior status, a targeted query can recover a venue-side cancellation missed by the WebSocket.
+An open-only response can omit an order that has just filled or been canceled.
 
-With `open_check_open_only=False`, the missing-order path works as follows:
+Both open-only and full-history checks use the recent local activity window, complete responsible-client
+coverage, configured lookback, and `open_check_missing_retries` before issuing a targeted query. A positive
+bulk report resets the counter. Sending an open-only missing-order query also resets the counter, so another
+attempt needs a fresh set of eligible checks. Query limits and throttling apply.
+`open_check_threshold_ms=5000` is a settling window since local activity, not a minimum order age.
+With `open_check_missing_retries=5`, the fifth eligible miss schedules one targeted query.
 
-1. Defer action during recent local order activity. `open_check_threshold_ms=5000` is a settling
-   window since local activity, not simply a minimum age since submission.
-1. Count consecutive eligible misses from successful reports covering the responsible client.
-   A positive order report resets the counter. Orders outside a configured lookback and incomplete
-   client coverage do not establish that an order is missing.
-1. At `open_check_missing_retries=5`, schedule a targeted order-status query, subject to per-cycle
-   query limits and throttling. This is the fifth eligible miss, not five additional queries.
-1. Reconcile a returned report with its fills. A failed or incomplete targeted query defers
-   resolution. If complete targeted coverage returns no report, the engine retains unacknowledged
-   Polymarket submissions. It resolves `ACCEPTED` as `REJECTED`, and `PARTIALLY_FILLED` as `CANCELED`.
-   Pending update or cancel states remain in flight.
+A returned report reconciles with its fills. If targeted coverage returns no report, open-only mode keeps the
+order open. Full-history mode (`open_check_open_only=False`) retains unacknowledged Polymarket submissions,
+resolves `ACCEPTED` as `REJECTED` and `PARTIALLY_FILLED` as `CANCELED`, and leaves pending update or cancel
+states unresolved. Failed or incomplete targeted coverage defers resolution in both modes.
 
 Polymarket first attempts [single-order recovery from trades](#single-order-recovery-from-trades) when its
 order lookup is empty. For a previously accepted cached order, empty trade history produces a `CANCELED`
@@ -1873,8 +2005,8 @@ instead preserve a non-terminal state.
 
 :::warning
 A successful empty order lookup plus empty trade history cannot distinguish venue cancellation from replica
-lag. The fallback can therefore close a previously accepted local order during sustained lag. The settling
-window and retry count reduce this risk. They do not prove that an order no longer exists.
+lag. In either check mode, the fallback can close a previously accepted local order during sustained lag.
+The settling window and retry count reduce this risk. They do not prove that an order no longer exists.
 :::
 
 #### Position checks
@@ -1898,34 +2030,47 @@ Mass status caps REST matched quantity using fills already applied in core and a
 pending settlement from creating an inferred fill, with or without a lookback window. Applied fills
 outside the lookback window still contribute to the cap.
 
+#### Restarting after order modification
+
+Persist order and position history to retain `ClientOrderId`, logical quantity, and venue ID history.
+[Venue responses](https://docs.polymarket.com/trading/manage-orders) have no client order ID or
+predecessor link, so an empty-cache restart loses chain identity. With default reconciliation:
+
+- **Live successor**: Reconciliation adopts an external order with its venue ID as `ClientOrderId`
+  and its signed leg quantity. Queries and cancels target that venue ID.
+- **Predecessor fills**: These recover as separate market orders with real trade IDs and reconstructed
+  commissions when history matches wallet exposure or a bounded window has no position report.
+  `Filled` covers recovered fills only; original size, limit price, time in force, and cancellation
+  status stay unknown.
+- **History limits**: A complete window can omit older predecessor fills because recovery follows each
+  live order's own venue order ID. Synthetic fills can restore exposure, but holdings cannot recover
+  missing trade IDs, order terms, or historical commissions.
+
 #### Recovering fills outside the lookback
 
-For a bounded lookback, the adapter recovers unapplied trades referenced by each in-scope open
-order's `associate_trades`:
+1. When an order includes `associate_trades`, the adapter validates those references even if the
+   order reports zero matched shares. It reuses trades in the window, skips references already
+   applied to the cached venue order, and fetches missing references by trade ID without a time filter.
+1. If an open order was created at or before the lookback boundary and its matched quantity remains
+   unaccounted for, the adapter queries older authenticated trades for its market. The query spans
+   the earliest such order's creation time and the lookback boundary. The adapter matches maker and
+   taker legs by venue order ID and validates ownership, instrument, side, and settlement.
 
-- Reuses trades returned within the window and fetches missing references by trade ID without a
-  time filter.
-- Validates the trade ID, order leg, ownership, instrument, and side before admitting a confirmed
-  fill. Duplicate references and overlapping history produce one fill per order leg and trade ID.
-- Skips lookups for references already applied to the cached venue order. Their quantities, trade
-  IDs, and commissions remain in its history and are not appended again. Applied fills returned
-  within the window still pass through position reconciliation.
+Repeated observations contribute one fill per order leg and trade ID. Applied fills returned within
+the window still pass through position reconciliation.
 
-Missing uncached references require serial requests and can exceed the node's `timeout_reconciliation`
-(30 seconds by default), failing startup. Increase the timeout when restoring orders with many
-older references.
+Both recovery steps issue requests in sequence. If they exceed the node's
+`timeout_reconciliation` (30 seconds by default), startup fails. Increase the timeout when
+restoring orders with extensive older history.
 
-Missing unapplied references, contradictory evidence, and request failures fail mass status rather
-than publish incomplete recovery.
-
-References require validation regardless of the matched counter. Before capping a bounded
-open-order report, the adapter rejects a matched quantity below its
-combined confirmed and cached fill evidence, counting each fill once.
+Mass status fails on missing unapplied references, failed trade ID lookups, or contradictory
+evidence. It also fails if confirmed and cached fills exceed an open order's matched quantity.
+If an older market query fails or the fill history remains short, mass status preserves the active
+orders and recovered fills and marks the window [incomplete](#completeness-checks).
 
 Recovery restores a resting BUY or SELL order's older partial fill with the same [trade ID as live
 fills](#trade-id-derivation), execution price, and reconstructed commission before later completion
-adds the remaining quantity. Wallet holdings do not establish which order filled. If the venue
-omits trade references, matched quantity stays capped to confirmed evidence and fills applied in core.
+adds the remaining quantity. Wallet holdings do not establish which order filled.
 
 Session mode uses the same recovery but omits wallet-wide positions. On an empty cache, startup
 restores historical order fills without opening a session position.
@@ -1964,10 +2109,12 @@ preserves their history. The cache's in-session purge methods skip open orders a
 
 A bounded mass status is complete only when:
 
+- Every required older market query succeeds.
 - Every in-scope historical fill maps to an instrument.
 - Every in-window confirmed maker trade has an owned maker order.
 - Every in-scope confirmed trade has an event time.
 - Every fill is backed by an order report or an eligible cached order.
+- Confirmed and cached fills account for every open order's matched quantity.
 
 An eligible cached order must match the fill's account and instrument and carry its venue order ID.
 An earlier ID from an [order modification](#order-modification) counts only if the fill is already
@@ -1997,9 +2144,9 @@ Polymarket commission.
 
 `/data/order/{id}` can return live or terminal orders. When it returns no order for a known ID,
 `generate_order_status_report` falls back to `/data/trades` and filters the returned trades by the venue order
-ID. This recovers a cached order whose terminal WebSocket update was missed. It prevents the engine from
-resolving a local `ACCEPTED` order as `REJECTED`. That false rejection would discard fills that already
-happened at the venue.
+ID. This recovers a cached order whose terminal WebSocket update was missed. In full-history mode, it
+prevents the engine from resolving a local `ACCEPTED` order as `REJECTED`. That false rejection would discard
+fills that already happened at the venue.
 
 Only `CONFIRMED` trades contribute to recovered fills. Pending and failed settlement states do
 not. A fill or void still waiting for the engine does not contribute, even when REST reports that
@@ -2028,11 +2175,12 @@ history alone:
   the locally applied matched quantity while terminal REST recovery waits for `CONFIRMED` or
   `FAILED`.
 - No cached order and no known client association (regardless of trades): returns `None`. The engine's
-  not-found-at-venue path resolves the local entry.
+  not-found-at-venue path resolves the local entry only in full-history mode.
 
-The bulk open-order response does not itself perform this per-order recovery. With
-`open_check_open_only=False`, the engine requests it after the missing-order retry threshold. With the default
-`True`, absent orders remain open for later reconciliation. See
+The bulk open-order response does not itself perform this per-order recovery. In either mode, the engine
+requests it after the missing-order retry threshold for eligible orders. Open-only checks skip orders still
+owned by in-flight recovery. The adapter's absence-based `Canceled` fallback applies in both modes, even
+though the engine itself keeps a no-report result open in open-only mode. See
 [missing orders and API lag](#missing-orders-and-api-lag).
 
 ### Ghost fills and cumulative quantities
@@ -2188,16 +2336,16 @@ venue commission, when `generate_missing_orders` is enabled.
 
 ### Terminal order handling
 
-Terminal quantity normalization triggers from the `MATCHED` order update for resting maker
-orders, or directly on the confirming taker trade for atomic FOK orders. It emits a reconciliation
-`OrderUpdated` which lowers the order quantity to the cumulative venue fill. It does not emit a
-fill and does not change positions, balances, or commissions.
+[Terminal quantity normalization](#terminal-quantity-normalization) starts from a `MATCHED` order
+update for resting orders, or directly from the confirming taker trade for atomic FOK orders. It
+emits only a reconciliation `OrderUpdated` that lowers the order quantity to the cumulative venue fill.
+Positions, balances, and commissions stay unchanged.
 
-IOC maps to venue FAK. Once a taker trade confirms, every positive difference between
-`original_size` and `size_matched` is an unfilled remainder which the venue has killed. The adapter
-therefore emits `OrderCanceled` after the real fills instead of normalizing quantity or leaving the
-order partially filled. REST reports apply the same rule when a `MATCHED` FAK has
-`size_matched < original_size`.
+IOC maps to venue FAK. Once a taker trade confirms, every positive difference between the
+submitted share quantity and the cumulative filled quantity is an unfilled remainder which the venue
+has killed. The adapter therefore emits `OrderCanceled` after the real fills instead of normalizing
+quantity or leaving the order partially filled. REST reports apply the same rule when a `MATCHED`
+FAK has `size_matched < original_size`; REST reports both fields in shares.
 
 When a confirmed trade arrives before the submit response, the same handling runs after buffered
 fills drain. A buffered `Canceled`, `Expired`, or `Rejected` report takes precedence.
@@ -2217,15 +2365,22 @@ configurable per-strategy. It lives in `nautilus_polymarket::common::consts`.
 
 ### Order message size denomination
 
-The user channel reports `original_size` on an `order` message as the signed `makerAmount`. For a
-market order type (`FAK` or `FOK`) BUY that amount is the pUSD budget rather than a share count, so
-a BUY of 100 shares at 0.01 reports `1`. The adapter divides by the order price when it must express
-that venue amount as shares in an order status report. Locally submitted quote-sized limit BUYs use
-the share quantity derived during signing as their authoritative fill-tracker quantity.
+The unit of `original_size` on a user-channel `order` message depends on the order:
 
-A SELL signs shares as its maker amount and needs no conversion. Resting types (`GTC` and `GTD`)
-pass through unchanged: their denomination is unconfirmed, and converting a share-denominated size
-would misreport every externally-managed resting order.
+- **Market order type (`FAK` or `FOK`) BUY**: The signed `makerAmount`, which is the pUSD budget
+  rather than a share count, so a BUY of 100 shares at 0.01 reports `1`. The adapter divides by the
+  order price when it must express that venue amount as shares in an order status report.
+- **Resting type (`GTC` or `GTD`) BUY**: Shares, so a BUY of 5 shares at 0.10 reports `5`. The size
+  passes through unchanged: converting a share-denominated size would misreport every
+  externally-managed resting order.
+- **SELL**: Shares. A SELL signs shares as its maker amount and needs no conversion.
+
+The venue reports a filled `FAK` or `FOK` order through `trade` messages, without an `order`
+message. This includes a partial `FAK` fill and a match after a venue delay. A `FOK` BUY that the
+venue accepts and then kills unfilled produces a `CANCELLATION` `order` message.
+
+Locally submitted quote-sized limit BUYs use the share quantity derived during signing as their
+authoritative fill-tracker quantity.
 
 ### Exec tester close residuals
 
@@ -2274,22 +2429,31 @@ snapshots leave the book gated until a valid snapshot arrives or recovery starts
 A zero timeout disables initial and reconnect deadlines, plus per-attempt snapshot deadlines
 within the 180-second retry budget. The budget still ends a pending attempt; later attempts time out after one minute.
 
-The venue sends a `book` snapshot on first subscribe and ignores duplicate subscribes. A book-delta
-subscription can join an asset held by quotes, trades, or resolution watches. Without an accepted
-snapshot, it starts recovery unless an armed deadline or running recovery already covers the book.
-Recovery cycles the asset's subscription until a valid snapshot arrives.
+On first subscribe, the venue sends a `book` snapshot if the book is available. The venue ignores
+duplicate subscribes. A book-delta subscription can join an asset held by quotes, trades, or
+resolution watches. Without an accepted snapshot, it starts recovery unless an armed deadline or
+running recovery already covers the book. Recovery cycles the asset's subscription until a valid
+snapshot arrives.
 
 A single `price_change` payload can contain interleaved updates for several assets. The adapter
 groups book updates by instrument, then splits consecutive updates by hash. Quote processing remains
 in venue payload order.
 Each hash group emits its own [normalized book delta batch](#price-change-bursts).
 
-Both book output modes reject input older than a retained timestamp mark. Incremental input advances
-it even while gated; snapshots advance it only after validation and acceptance.
+Both book output modes reject input older than a retained timestamp mark, except during recovery
+when a snapshot matches the newest withheld update's non-empty hash. The snapshot cannot predate
+the published book. Incremental input advances the mark even while gated; snapshots advance it only
+after validation and acceptance.
 
-- Book-delta unsubscribe, shard reconnect, and tick-size changes reset the mark.
 - Recovery subscription cycles retain it.
-- Disconnect clears it. A retained published book can still reject older snapshots.
+- A WebSocket tick change resets it. A book-delta unsubscribe resets it unless the adapter has
+  recorded a WebSocket or CLOB tick change for the instrument.
+- A CLOB-confirmed tick sets it to the later of the CLOB book's venue timestamp and the last
+  publication.
+- Reconnects and disconnects clear the mark except for the publication and tick timestamps retained
+  for instruments with a recorded WebSocket or CLOB tick change. A WebSocket tick change's
+  timestamp applies to snapshots without a tick field until the book is first reseeded.
+- After a disconnect, a retained book can still reject snapshots older than its last update.
 
 Equal millisecond timestamps do not establish source order.
 
@@ -2325,7 +2489,7 @@ and sizes with the cached quote regardless of which message type produced it. An
 `book` or `price_change` quote updates the cached timestamp without publication, so older quotes
 are rejected, including for quote-only subscriptions.
 
-##### `best_bid_ask` handling
+#### `best_bid_ask` handling
 
 With `subscribe_new_markets` enabled, the venue also sends `best_bid_ask` events when an asset's top of book
 moves. Every market connection requests these asset-scoped events. Only the primary connection forwards global
@@ -2344,8 +2508,8 @@ messages, so a size update with a slightly earlier venue timestamp is still acce
 The adapter ignores events older than the cached quote or, with effective deltas, the local
 book. It also rejects locked, crossed, out-of-range, and off-grid events.
 
-With a book delta subscription, both modes also discard snapshots older than the book's retained
-timestamp mark before quote processing. A snapshot rejected by book hash validation emits no quote.
+With a book delta subscription, both modes apply the book timestamp rules above before quote
+processing. A snapshot rejected by book hash validation emits no quote.
 
 An empty price, a bid at or below zero, or an ask at or above one is a missing side. By default,
 `drop_quotes_missing_side` drops the event. When missing sides are allowed, the missing price uses
@@ -2360,15 +2524,21 @@ exact wire values and level order. It logs and rejects a mismatch before the sna
 - Emit snapshot-derived deltas or quotes.
 - Resume gated book deltas.
 
-For book-delta subscribers, a hash rejection drops the comparison book and gates `price_change` deltas:
+For book-delta subscribers, rejecting a decoded `book` message gates `price_change` deltas. Rejections
+include hash mismatches, invalid timestamps or levels, and snapshots the adapter cannot apply. A
+hash mismatch also drops the comparison book.
 
 - An armed initial or reconnect deadline starts recovery at expiry.
-- During recovery, a mismatch fails the attempt and resubscribes immediately, without waiting for its snapshot deadline.
-- Otherwise, recovery starts immediately.
+- After a confirmed recovery resubscribe, rejection fails the attempt before its snapshot deadline.
+  A stale snapshot can also fail that attempt.
+- With no recovery owner or armed deadline, recovery starts immediately.
 
-The next accepted snapshot emits a full `CLEAR` reseed, including with effective deltas.
+After a hash mismatch, the next accepted snapshot emits a full `CLEAR` reseed, including with effective deltas.
 
-After exhausting its retry budget, recovery retries at intervals that double from one to fifteen minutes.
+After exhausting its retry budget, recovery retries at intervals that double from one to fifteen
+minutes. For a book with no accepted snapshot in its current book-delta subscription, a confirmed
+resubscribe followed by a snapshot timeout skips the rest of the retry budget. A valid snapshot can
+complete recovery between attempts.
 
 [Polymarket book messages](https://docs.polymarket.com/market-data/realtime-data) can omit hash inputs
 such as `tick_size` and `last_trade_price`. Instrument metadata supplies missing `min_order_size` and
@@ -2488,7 +2658,7 @@ snapshot batches (see [Data client options](#data-client-options)):
   `best_bid_ask` quote ticks. This can change those quote sizes and their unchanged-quote
   suppression, and the carried sizes can affect later `price_change` quotes. Trades are unchanged.
 
-#### PolyBolt reference prices
+### PolyBolt reference prices
 
 The data client also supports Polymarket's PolyBolt reference-price channels: crypto spot
 (`price.crypto`), 60-second Chainlink crypto TWAP (`price.crypto.twap`), and equity, ETF, forex,
@@ -2531,7 +2701,7 @@ strategy.subscribe_data(equity_type, client_id=POLYMARKET_CLIENT_ID)
 strategy.subscribe_data(twap_type, client_id=POLYMARKET_CLIENT_ID)
 ```
 
-##### Symbols and values
+#### Symbols and values
 
 Symbols are lowercase and USD-quoted, for example `btcusd`, `ethusd`, `aapl`, `eurusd`, or `xauusd`. Matching
 is case-insensitive and published symbols are lowercase. At subscription time, the adapter rejects legacy RTDS
@@ -2553,14 +2723,14 @@ Each sample also carries:
 Equity snapshot points omit venue receipt and carried-forward metadata. The adapter sets `received_at_ms=None`
 and `is_carried_forward=False`. These defaults do not imply a fresh value.
 
-##### Subscriptions, snapshots, and reconnects
+#### Subscriptions, snapshots, and reconnects
 
 The feed authenticates once per connection, waits for the venue's `authed` acknowledgement, and only then
 sends one subscription per `(channel, symbol)`. Every new subscription first receives a two-minute snapshot,
 emitted point by point in order, and then live updates. PolyBolt allows 64 subscriptions per connection. The
 65th distinct `(channel, symbol)` is rejected with an error.
 
-##### Reconnect replay
+#### Reconnect replay
 
 After reconnecting, the feed re-authenticates and replays retained subscriptions. A fresh snapshot
 can backfill the disconnect interval within its two-minute history. Consumers may receive a burst
@@ -2578,7 +2748,7 @@ The TWAP replay guard survives reconnects:
 
 TWAP snapshot processing stops at the first conflicting or invalid point and discards the rest of that frame.
 
-##### Authentication failures
+#### Authentication failures
 
 | Venue error                      | Adapter response                                                    |
 | -------------------------------- | ------------------------------------------------------------------- |
@@ -2593,7 +2763,7 @@ with corrected credentials, because reconnecting the same client retries the rej
 A transient auth outage never takes down the market data socket. The venue allows eight auth frames
 per connection, so a prolonged outage moves to a fresh connection before the ninth frame.
 
-##### Sequence gap recovery
+#### Sequence gap recovery
 
 Every envelope carries a dense per-channel `seq` that resets on each connection. A gap,
 regression, or positive `dropped` count triggers a warning and a fresh snapshot: every subscription
@@ -2606,7 +2776,7 @@ The replay guard keeps backfill free of duplicates. The live envelope revealing 
 emitted, so missing points at or before that symbol's newly emitted timestamp are suppressed.
 The fresh snapshot can backfill other symbols whose timestamps have not advanced past the missing points.
 
-##### Request pacing and close codes
+#### Request pacing and close codes
 
 Subscription and unsubscription requests share a quota that admits one frame every 53 ms,
 leaving room under the venue's combined 20-frame-per-second limit. The feed batches recovery for
@@ -2630,7 +2800,7 @@ The venue's close codes follow their documented recovery policies:
 
 Other close codes reconnect with the shared client's backoff.
 
-##### Migrating from RTDS
+#### Migrating from RTDS
 
 The RTDS price transport and its public types were removed without compatibility aliases. Update
 code and serialized configurations to the new names:
@@ -2691,9 +2861,14 @@ These scopes compose rather than override each other: filter-driven queries run 
 explicit slug or series scope, and `load_ids` loads additively on top. Only the unfiltered
 full-universe fetch is suppressed once an explicit scope is present.
 
-The same composition applies to periodic refreshes driven by `update_instruments_interval_mins`.
-Scopes configured at startup keep refreshing for the client's lifetime, so bootstrap and refresh
-universes match.
+#### Periodic instrument refresh
+
+Set `update_instruments_interval_mins` to a positive value to enable periodic refresh.
+
+- **Discovery scopes** configured at startup apply to every periodic refresh.
+- **Tracked markets** include cached markets with quote, book-delta, trade, status, or close
+  subscriptions, or an active or paused resolution watch. The adapter also looks up tracked markets
+  outside the discovery results, even when discovery is unconfigured or fails.
 
 #### Markets awaiting CLOB metadata
 
@@ -2723,8 +2898,12 @@ subscriptions without further retries or a terminal-miss error. It logs the reje
 
 The Rust data client tracks Polymarket exposure by `condition_id` so both YES and NO legs
 close together when the venue resolves the market. Position events add open Polymarket binary
-option instruments to an internal watchlist. Data clients can also watch an instrument without a
-position by subscribing to `InstrumentStatus`, `InstrumentClose`, or both.
+option instruments to an internal watchlist. The data client takes a position's instrument from its loaded
+set or, failing that, from the shared cache, so wallet positions outside discovery filters also enter the
+watchlist. Periodic metadata refresh does not cover a watch taken from the shared cache: it keeps the cached
+end date, so a postponed market can time out before it resolves. To keep its deadline current, include the
+market in the data client's discovery filters or `load_ids`. Data clients can also watch an instrument
+without a position by subscribing to `InstrumentStatus`, `InstrumentClose`, or both.
 
 The subscriptions are independent: a status subscription emits only the status close, while a close
 subscription emits only the settlement price. Unsubscribing from one does not remove the other.
@@ -2747,6 +2926,14 @@ filter discards the retained outcome.
 Once a watched condition expires, the data client waits `resolve_poll_grace_secs`, then polls Gamma
 every `resolve_poll_interval_secs` until the condition resolves or
 `resolve_poll_max_wait_secs` elapses.
+
+Failed CLOB fallback lookups use per-condition retry delays, starting at 60 seconds and doubling
+after each failure up to 15 minutes. Automatic polling skips that condition's CLOB lookup until the
+delay elapses. A successful CLOB lookup resets the delay, even if the market remains unresolved.
+Gamma polling continues at `resolve_poll_interval_secs` during CLOB backoff.
+
+Manual resolution requests bypass the CLOB delay. Their failed CLOB lookups still increase the delay
+for later automatic polls.
 
 | Delivery path         | Configuration and eligibility                                         | Release                                                      |
 | --------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------ |
@@ -2806,18 +2993,24 @@ users can redeem CTF and V2 positions with [Position operations](#position-opera
 
 #### Closure and subscription release
 
-Gamma's positive `closed=true` evidence stops normal quote, trade, and book-delta streams for both outcome
-siblings, even when the payload cannot produce usable instruments. For `v2`, `resolutionStatus="resolved"`
-also stops these streams when `closed=false`. Closure alone does not establish a winner
-or emit settlement events. Existing resolution owners remain available for polling or manual recovery. An
-enabled, unpaused resolution WebSocket may remain until resolution or timeout. Later live subscriptions cannot
-reopen the closed condition.
-
-The same apply path handles auto-load outcomes, WebSocket `market_resolved` events, automatic polling, and
-manual requests. Successful resolution emits each admitted owner's event types once, removes those owners and
-the condition's watch, and releases its WebSocket subscriptions. Existing pending data intents retain their
-outcome until admission or cancellation. New subscriptions cannot re-enroll the resolved condition. Automatic
-delivery never bypasses instrument-filter admission.
+- **Metadata refresh** preserves a tracked market's trading state. If Gamma reports closure before
+  the adapter records it and moves an overdue outcome's expiry into the future, the adapter keeps
+  the cached expiry so the closure probe can check the market. A later refresh can apply the new
+  expiry once closure is recorded.
+- **Scheduled expiry** makes an open market eligible for the closure probe. Normal subscriptions can
+  stay active until the probe or a resolution path confirms closure.
+- **Confirmed closure** stops normal quote, trade, and book-delta streams for both outcomes. Gamma's
+  `closed=true` confirms closure even if the payload cannot produce usable instruments. For `v2`,
+  `resolutionStatus="resolved"` also stops these streams when `closed=false`. Closure alone does not
+  establish a winner or emit settlement events. Existing resolution owners remain available for polling
+  or manual recovery. An enabled, unpaused resolution WebSocket may remain until resolution or timeout.
+  Later live subscriptions cannot reopen the closed condition.
+- **Resolution** uses the same apply path for auto-load outcomes, WebSocket `market_resolved` events,
+  automatic polling, and manual requests. Successful resolution emits each admitted owner's event
+  types once, removes those owners and the condition's watch, and releases its WebSocket subscriptions.
+  Existing pending data intents retain their outcome until admission or cancellation. New subscriptions
+  cannot re-enroll the resolved condition. Automatic delivery for pending data subscriptions requires
+  instrument-filter admission.
 
 #### Timeout, reconnect, and reset
 
@@ -2825,6 +3018,9 @@ After `resolve_poll_max_wait_secs`, the watch pauses and releases resolution-onl
 including when polling is disabled. An open market's independent quote, trade, or book subscriptions are
 unaffected by this pause. The client retains settlement metadata and ownership for manual recovery. A manual
 request does not restart the automatic deadline.
+
+An **expiry correction** updates the watch deadline, including for closed markets awaiting settlement.
+If the corrected deadline is in the future, a paused watch can resume its configured automatic resolution paths.
 
 - **Disconnect**: Stops network work.
 - **Reconnect**: Resumes unfinished loading and replays cached, active resolution WebSocket subscriptions.
@@ -2939,13 +3135,17 @@ not retry a quarantined trade.
 
 #### Terminal quantity normalization
 
-For a fully matched order, terminal quantity normalization waits for every trade ID in the order's
-`associate_trades` list to confirm before lowering the order quantity to its actual fills. A hard-faulted
-trade in that list does not release it. See [Settlement faults](#settlement-faults).
+For a tracked resting order, the adapter lowers the order quantity to its actual fills when the
+`MATCHED` update and settlement evidence agree:
 
-REST recovery of a confirmed trade after a WebSocket gap applies the same order-only normalization.
-If a `MATCHED` WebSocket update omits `associate_trades`, the adapter does not infer finality. The
-next REST reconciliation recovers the residual after the trade reaches `CONFIRMED`.
+- With a populated `associate_trades` list, every listed trade must confirm.
+- With an absent, null, or empty list, confirmed maker or taker fills for that venue order ID must
+  equal both `size_matched` and the tracked filled quantity. A REST-confirmed cancellation,
+  a WebSocket cancellation or expiry, or a replacement prevents correction for that venue order.
+
+A hard fault withholds the correction. See [Settlement faults](#settlement-faults). If the
+quantities disagree or a leg remains unsettled, the adapter defers the correction. A later
+`MATCHED` update or a confirmed trade over WebSocket or REST can resolve the gap.
 
 ### Subscription limits
 
@@ -3088,9 +3288,10 @@ Class/struct: `PolymarketDataClientConfig`.
 | `api_key`, `api_secret`, `passphrase` | `None`    | CLOB L2 credentials for PolyBolt price channels; fall back to `POLYMARKET_*` variables.       |
 | `proxy_url`                           | `None`    | HTTP or HTTPS proxy for every data transport.                                                 |
 | `http_timeout_secs`                   | `60`      | HTTP timeout in seconds.                                                                      |
+| `gamma_http_max_retries`              | `3`       | Gamma client retries per HTTP request. `0` disables these retries.                            |
 | `ws_timeout_secs`                     | `30`      | Positive WebSocket timeout in seconds per connection attempt, including reconnects.           |
 | `ws_max_subscriptions`                | `200`     | Per-connection subscription cap; the market pool shards across connections at this bound.     |
-| `update_instruments_interval_mins`    | `60`      | Instrument catalog refresh interval in minutes; pass `None` to disable it.                    |
+| `update_instruments_interval_mins`    | `60`      | Interval (minutes) between instrument catalog refreshes. `None` disables periodic refresh.    |
 | `subscribe_new_markets`               | `false`   | Subscribe to discovery and resolution events; also enables `best_bid_ask` quote ticks.        |
 | `new_market_filter`                   | `None`    | Rust-only filter applied to newly discovered markets before instrument emission.              |
 | `new_market_fetch_max_concurrency`    | `8`       | Bound concurrent market fetches from discovery events.                                        |
@@ -3102,15 +3303,18 @@ Class/struct: `PolymarketDataClientConfig`.
 | `auto_load_retry_delay_initial_secs`  | `5.0`     | Initial auto-load retry delay in seconds.                                                     |
 | `auto_load_retry_delay_max_secs`      | `15.0`    | Maximum auto-load retry delay in seconds.                                                     |
 | `resolve_poll_enabled`                | `true`    | Poll expired watched conditions for resolution.                                               |
-| `resolve_poll_interval_secs`          | `30`      | Resolution polling interval in seconds.                                                       |
+| `resolve_poll_interval_secs`          | `30`      | Interval (seconds) between resolution polls.                                                  |
 | `resolve_poll_grace_secs`             | `10`      | Delay in seconds after expiry before polling begins.                                          |
 | `resolve_poll_max_wait_secs`          | `1,800`   | Pause automatic polling after this many seconds from expiration.                              |
 | `transport_backend`                   | `Sockudo` | WebSocket transport implementation.                                                           |
 | `book_snapshot_timeout_secs`          | `10`      | Snapshot wait in seconds; `0` disables these deadlines.                                       |
-| `book_stale_check_interval_secs`      | `5`       | Book feed staleness check interval in seconds.                                                |
+| `book_stale_check_interval_secs`      | `5`       | Interval (seconds) between book feed staleness checks.                                        |
 | `book_stale_threshold_secs`           | `0`       | Maximum book feed silence in seconds before reporting stale; `0` disables the monitor.        |
 
-Retry delays must be finite and nonnegative, and the maximum must be at least the initial delay.
+The HTTP transport can still replay Gamma requests after certain HTTP/2 errors. Auto-load and
+market resolution use separate retry policies.
+
+Auto-load retry delays must be finite and nonnegative, and the maximum must be at least the initial delay.
 Both must fit in a Rust duration after adding up to 25% jitter. A zero delay permits an immediate retry;
 use `auto_load_max_retries=0` to disable retries.
 
@@ -3135,6 +3339,7 @@ Class/struct: `PolymarketExecutionClientConfig`.
 | `signature_type`                                    | `Eoa`                 | `Eoa`, `PolyProxy`, `PolyGnosisSafe`, or `Poly1271`.                                                                  |
 | `signer_type`                                       | `Owner`               | `Owner` or `Session`; sessions require explicit credentials and `Poly1271`.                                           |
 | `base_url_http`, `base_url_ws`, `base_url_data_api` | `None`                | Override the respective production endpoint.                                                                          |
+| `base_url_gamma`                                    | `None`                | Override the Gamma endpoint used to load wallet instruments during connect.                                           |
 | `proxy_url`                                         | `None`                | HTTP or HTTPS proxy for every execution transport.                                                                    |
 | `http_timeout_secs`                                 | `60`                  | HTTP timeout in seconds.                                                                                              |
 | `max_retries`                                       | `3`                   | Retries for single-order submit/cancel requests and for each batch-cancel chunk.                                      |
@@ -3174,7 +3379,7 @@ After such a failure, explicitly disconnect and reconnect the client to restore 
 
 Set `proxy_url` to apply one HTTP or HTTPS proxy to every transport owned by that client. The data
 client routes CLOB HTTP, Gamma HTTP, Data API HTTP, the market WebSocket pool, and PolyBolt through the
-proxy. The execution client routes authenticated CLOB HTTP, Data API HTTP, and the authenticated
+proxy. The execution client routes authenticated CLOB HTTP, Gamma HTTP, Data API HTTP, and the authenticated
 user WebSocket through it. Configure the same value on both clients when running data and execution
 together.
 
@@ -3203,8 +3408,30 @@ CLOB after applying account ownership, instrument filters, and position dust and
 exclusions. It skips rows for unsupported markets with a warning. An unmapped supported `v1` or `v2` row
 or a failed version lookup still fails the report request.
 
-Cached open orders and positions without explicit supported protocol metadata are skipped with a warning.
-Confirmed trades on those instruments fail fill-report generation. Reload old cached instruments before trading.
+During each connection setup, including when startup reconciliation is disabled, the execution client reads
+the wallet's open orders and, for `Owner` signers, its positions, and applies these scope rules. It loads
+missing supported `v1` and `v2` instruments by condition ID from open and closed Gamma markets, independently
+of discovery filters, and emits them as instrument events. `LiveNode::run()` caches them before startup
+reconciliation, and instrument subscribers receive them. The adapter does not subscribe to market data for
+them.
+
+- **Failures**: A failed lookup, a lookup that exceeds 15 seconds, or missing Gamma metadata logs a warning
+  and does not fail the connection. Startup reconciliation fails for an in-scope open order or position whose
+  instrument is still missing. If the node's `timeout_connection` expires during the lookup, startup fails with
+  an `exec-connect timeout` instead.
+- **Large wallets**: The client checks each missing market on CLOB in turn, so a wallet with many markets
+  outside discovery can exceed the budget. Set `load_ids` or widen discovery to cover those markets.
+- **Timing**: The client loads instruments only for records that exist at connect.
+
+The cache includes metadata needed to understand existing exposure. Strategies must apply their own
+entry scope rather than treating every cached or published instrument as an entry candidate.
+
+For reconciliation, older cached instruments without a `market_version` key can use the `version`
+in their saved `gamma_market` JSON when its `conditionId` matches the cached condition. The same
+protocol and Combo validation still applies. An explicit invalid `market_version` is never replaced
+by this fallback, and the cache is not rewritten. Without usable protocol evidence, cached open
+orders and positions are skipped with a warning and confirmed trades fail fill-report generation.
+Reload old cached instruments before submitting or modifying orders.
 
 `event_slugs`, `market_slugs`, `series_ids`, `filters`, and `event_slug_builder` discover instruments. They do
 not classify unmapped records. A node that scopes discovery with those fields and still wants scoped
@@ -3228,7 +3455,7 @@ The adapter uses the Gamma market and event keyset endpoints. It validates filte
 the first HTTP request, follows `next_cursor`, and applies the endpoint page ceilings of 100 markets
 and 500 events.
 
-##### Market keyset fields
+**Market keyset fields**:
 
 | Class         | Fields                                                                                                                                                                                                                                                                                                                    |
 | ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -3242,7 +3469,7 @@ The provider `filters` dictionary accepts only market fields. Rust callers confi
 `EventParamsFilter` and `GetGammaEventsParams`. Event-only fields such as `live` or `tag_slug` are not valid
 provider dictionary keys.
 
-##### Event keyset fields
+**Event keyset fields**:
 
 | Class         | Fields                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -3251,7 +3478,7 @@ provider dictionary keys.
 | Compatibility | `active`, `archived`                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | Client only   | `offset`, `max_events`                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 
-##### Filter values and validation
+**Filter values and validation**:
 
 Repeated fields are sent as repeated query keys. `offset` is applied across returned keyset pages and is never
 sent to Gamma. `max_markets` caps markets locally, with each binary market normally producing two instruments.

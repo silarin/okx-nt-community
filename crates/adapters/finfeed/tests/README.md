@@ -95,7 +95,7 @@ modeled field and response position using exact decimals:
 
 | Test                                                               | Raw capture and sample variable                                                                                                                         | Required result             |
 | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| `book_history::bounded_live_history_matches_raw_sample`            | Closed outcome/date selected by [the live check](integration/book_history.rs), `limit=100`; `FINFEED_BOOK_HISTORY_SAMPLE`                               | 100 matching records        |
+| `book_history::bounded_live_history_matches_raw_sample`            | Outcome in [the live check](integration/book_history.rs), 8 October 2026 [00:00, 01:00) UTC, `limit=100`; `FINFEED_BOOK_HISTORY_SAMPLE`                 | 696 matching records        |
 | `exchange_ohlcv::bounded_live_exchange_history_matches_raw_sample` | `/v1/ohlcv/POLYMARKET/history`, `period_id=1HRS`, `time_start=2026-10-11T00:00:00Z`, `time_end=2026-10-12T00:00:00Z`, `limit=5`; `FINFEED_OHLCV_SAMPLE` | Five distinct matching rows |
 
 Set the sample variable to the saved JSON path. These comparisons do not prove completeness,
@@ -104,9 +104,10 @@ action semantics, or query-bound inclusion.
 ### Delivery checks
 
 Native [delivery checks](integration/delivery.rs) compare callbacks with raw responses forwarded
-through a recording peer. Supply a key containing only ASCII letters, digits, hyphens, and underscores,
-followed by `\nSOPS_OK\n` on stdin, then close the pipe. Emit the marker only after credential extraction
-succeeds. Keep the key out of arguments, environment variables, files, and logs. Use `cargo test` so
+through a recording peer using curl 7.83 or newer. Supply a key containing only ASCII letters, digits,
+hyphens, and underscores, followed by `\nSOPS_OK\n` on stdin, then close the pipe. Emit the marker
+only after credential extraction succeeds. Keep the key out of arguments, environment variables,
+files, and logs. Use `cargo test` so
 the test inherits stdin; run one check per process:
 
 ```bash
@@ -115,21 +116,81 @@ CARGO_BUILD_JOBS=8 cargo test --locked -p nautilus-finfeed --test integration --
   --nocapture --test-threads=1
 ```
 
-Replace the exact name to select the bar check:
+To select the bar check, replace the exact test name and set `FINFEED_BAR_OUTCOME` to an active
+FinFeed Polymarket outcome ID ending in `_YES` or `_NO`. Choose an outcome with recent `1SEC` bars.
 
-| Test                                                             | GET allowance | Required delivery                                                                                         | Deadlines and cadence                     |
-| ---------------------------------------------------------------- | ------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| `delivery::bounded_quote_history_matches_received_provider_rows` | 4             | Three quotes from the requested hour, selected from whole-date history in receive-time order              | 600 s per GET; 640 s for native delivery  |
-| `delivery::bounded_closed_bar_publication_and_reconnect`         | 18 total      | Positive initial and resumed bars; exact returned periods; strict advancement past the retained watermark | 600 s per generation; 100 s poll interval |
+| Test                                                             | Max GETs per run | Required delivery                                                                                         | Deadlines and cadence                     |
+| ---------------------------------------------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| `delivery::bounded_quote_history_matches_received_provider_rows` | 4                | Three quotes from the requested hour, selected from covering-hour history in receive-time order           | 600 s per GET; 640 s for native delivery  |
+| `delivery::bounded_closed_bar_publication_and_reconnect`         | 18               | Positive initial and resumed bars; exact returned periods; strict advancement past the retained watermark | 600 s per generation; 100 s poll interval |
 
-The first resumed bar must end before reconnect starts, exposing an incorrect reconnect-time watermark
-reset. Overlapping-response duplicate suppression has a separate local test in `bar_polling`.
+The client stays disconnected for at least ten seconds to give the source time to close another bar.
+The first resumed bar must end by the time reconnect starts, exposing an incorrect reconnect-time
+watermark reset. Output lists the returned period ends and matching raw rows. The success summary
+includes the retained watermark. A local `bar_polling` test checks duplicate suppression across overlapping responses.
 Both delivery checks use at least ten-second GET spacing, no retries, and stop forwarding after any
 non-200 response or transport failure. A captured status of `None` means no provider HTTP status is established;
-the peer supplies a synthetic 504. Empty or saturated data, deadlines, and quota failures leave delivery
-unverified. The quote check's covering-hour control does not prove native delivery or complete history.
+the peer supplies a synthetic 504. Empty data, deadlines, and quota failures leave delivery unverified.
+The quote check expects the single-hour response to omit `X-Next-Time-Start`. Its covering-hour
+control alone does not prove native delivery or complete history.
+
+### Observed live bar delivery
+
+On 2026-12-05 UTC, the native client published three initial and three resumed `1SEC` bars for
+Polymarket outcome `BITCOIN-ABOVE-52K-ON-DECEMBER-5-2026_YES`. Each bar matched the returned FinFeed
+period in OHLCV and used the period end for both timestamps. The test also checked the instrument
+and external bar type. The first resumed bar ended at `00:24:48`, after the retained watermark at
+`00:24:37` and before reconnect began at `00:25:01`.
+The test used 12 GETs, including bootstrap and period lookups. All returned HTTP 200.
+
+The result applies to the sampled outcome and reconnect window. See the integration guide's
+[prices and finality limits](../../../../docs/integrations/finfeed.md#prices-and-finality).
+
+### Observed historical samples
+
+Bounded read-only Polymarket samples exercise native pagination and delivery on 2026-11-02 UTC.
+For outcome `BITCOIN-ABOVE-76K-ON-NOVEMBER-3-2026_YES`:
+
+| Native history | Window (UTC)           | Observed result                                                         |
+| -------------- | ---------------------- | ----------------------------------------------------------------------- |
+| Book deltas    | `[20:00:05, 20:02:00]` | 13900 deltas; 13774 completed groups pass book integrity checks         |
+| Quotes         | `[20:00:00, 20:59:59]` | 30132 quotes across four pages; every field matches joined raw controls |
+| Trades         | `[20:00:00, 20:59:59]` | 8 trades; every field matches the raw control                           |
+
+Reconstructed bid/ask prices and sizes match quote history at all 639 comparable timestamps in the
+book window. These are comparisons between FinFeed surfaces, not independent historical venue books.
+A separate capped cross-hour book response matches all 10000 records against independent hourly controls.
+
+For outcome `WILL-SANDRA-HULLER-BE-NOMINATED-FOR-BEST-SUPPORTING-ACTRESS-AT-THE-99TH-ACADEMY-AWARDS-2026101318015_YES`,
+native one-minute bars in `[20:00:00, 21:00:00]` match all seven raw control periods. Native activity in
+`[20:01:00, 21:56:00]` matches 294 quotes and one trade against both hourly controls. The native book
+request for that two-hour window times out with a 180-second HTTP timeout. Its raw cross-hour control
+returns 508 records in approximately 105 seconds, matching both hourly book controls.
+
+These samples do not establish complete coverage, a maximum timestamp delay, all markets or dates,
+or a reliable response-time bound. Live trades and bars do not saturate their production page caps.
+The quote smoke above selects an end 100 ns before the next UTC hour to retain its four-GET allowance;
+local native request tests separately cover inclusive hour boundaries.
 
 ## LiveNode and DataTester checks
+
+### Recorded Kalshi samples
+
+Two bounded Python `LiveNode` runs on 2026-11-10 UTC each load one `FINFEED_KALSHI` outcome with public
+Kalshi market/event metadata. Each run receives one FinFeed quote and an L2 book, then stops cleanly. Each uses
+four FinFeed managed attempts and two public Kalshi metadata GETs, ten-second pacing, and no application retries. Definitions and data retain
+six-place prices and two-place sizes; both public markets define a `0.01` tick.
+
+| Outcome                   | Bid levels | Ask levels |
+| ------------------------- | ---------- | ---------- |
+| `BEYONCEGENRE-30-TCA_YES` | 1          | 11         |
+| `CHINAUSGDP-30_NO`        | 20         | 18         |
+
+These samples do not verify Kalshi history or trade delivery. Local [Kalshi tests](integration/kalshi.rs)
+cover Yes and No outcomes, price bands, archive lookup, mixed-venue reconnect, and failed-refresh preservation.
+The committed live runners below target Polymarket.
+
+### Runnable Polymarket checks
 
 Local [Rust node tests](integration/node.rs) route quotes and managed books through `DataTester`, checking
 exact values, headers, and four requests. Python's `test_builtin_data_tester_shares_activity_and_stops`
@@ -177,18 +238,19 @@ pagination termination/bounds/cycles/duplicates, malformed data, precision, over
 redirects, timeouts, cancellation, pacing, concurrency, budgets, and redaction. Native tests cover
 explicit proxies and disabled ambient proxies.
 
-| Endpoint family              | Transport evidence                                             | Domain evidence                                                          |
-| ---------------------------- | -------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| Exchanges and metadata       | `exchanges_use_authenticated_shared_transport`                 | Startup and selected-exchange validation                                 |
-| Listings and active IDs      | `cursor_and_active_pagination_terminate_only_at_terminal_page` | `dst::paginated_discovery_loads_only_the_explicit_outcome`               |
-| Outcome metadata             | Exact route/model tests                                        | `data::fresh_instrument_requests_and_empty_windows_preserve_every_field` |
-| Current/latest activity      | Exact route/model tests                                        | Exact quote/trade polling and deduplication                              |
-| Current book                 | Exact route/model tests                                        | Atomic L2 MBP snapshots, delta batches, and depth                        |
-| Historical book events       | [Book history tests](integration/book_history.rs)              | [Bounded replay](book_history.md#bounded-replay-contract)                |
-| OHLCV periods/latest/history | Exact route/model tests                                        | Catalog matching, closed-bar polling, and historical bars                |
-| Exchange-wide OHLCV          | [Exchange OHLCV tests](integration/exchange_ohlcv.rs)          | Raw market rows; no native mapping or metadata traversal                 |
-| Flat-file OHLCV              | [Flat-file tests](integration/flat_file_ohlcv.rs)              | Explicit raw source; native bars stay DB-backed                          |
-| Trade/quote history          | Exact route/model tests                                        | Daily retrieval, filtering, ordering, ties, and limits                   |
+| Endpoint family              | Transport evidence                                             | Domain evidence                                                                           |
+| ---------------------------- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| Exchanges and metadata       | `exchanges_use_authenticated_shared_transport`                 | Startup and selected-exchange validation                                                  |
+| Listings and active IDs      | `cursor_and_active_pagination_terminate_only_at_terminal_page` | `dst::paginated_discovery_loads_only_the_explicit_outcome`                                |
+| Outcome metadata             | Exact route/model tests                                        | `data::fresh_instrument_requests_and_empty_windows_preserve_every_field`                  |
+| Public Kalshi metadata       | [Kalshi tests](integration/kalshi.rs)                          | Market/event identity, archive fallback, retry pacing, and credential/allowance isolation |
+| Current/latest activity      | Exact route/model tests                                        | Exact quote/trade polling and deduplication                                               |
+| Current book                 | Exact route/model tests                                        | Atomic L2 MBP snapshots, delta batches, and depth                                         |
+| Historical book events       | [Book history tests](integration/book_history.rs)              | [Bounded replay](book_history.md#bounded-replay-contract)                                 |
+| OHLCV periods/latest/history | Exact route/model tests                                        | Catalog matching, closed-bar polling, and historical bars                                 |
+| Exchange-wide OHLCV          | [Exchange OHLCV tests](integration/exchange_ohlcv.rs)          | Raw market rows; no native mapping or metadata traversal                                  |
+| Flat-file OHLCV              | [Flat-file tests](integration/flat_file_ohlcv.rs)              | Explicit raw source; native bars stay DB-backed                                           |
+| Trade/quote history          | Exact route/model tests                                        | Covering-hour retrieval, whole-hour cursors, filtering, ordering, ties, and limits        |
 
 `all_endpoint_paths_queries_and_models` supplies the shared route/model checks.
 [Model](../src/http/models.rs), [symbol](../src/common/symbol.rs), [parser](../src/http/parse.rs),
@@ -212,7 +274,7 @@ Python cases run through the [node suite](../../../../python/tests/unit/adapters
 | TC-D12         | Book depth                         | `book_polling` depth-limit, duplicate-command, and above-inline-capacity cases                       |
 | TC-D13, TC-D41 | Book snapshots and historical bars | `data::books_and_closed_bars_preserve_complete_envelopes`; future-closing bars excluded              |
 | TC-D20, TC-D30 | Quote/trade polling                | `polling::shared_latest_poll_preserves_every_field_ties_duplicates_and_older_events`                 |
-| TC-D21, TC-D31 | Quote/trade history                | `data::quotes_and_trades_preserve_envelopes_boundaries_order_and_exact_limits`; empty dates and ties |
+| TC-D21, TC-D31 | Quote/trade history                | `data::quotes_and_trades_preserve_envelopes_boundaries_order_and_exact_limits`; empty hours and ties |
 | TC-D40         | Bar polling                        | `bar_polling::public_bars_start_at_subscribe_and_restore_without_duplicates`                         |
 | TC-D50, TC-D51 | Mark/index prices                  | Unsupported subscriptions                                                                            |
 | TC-D52, TC-D53 | Funding rates/history              | Unsupported                                                                                          |
@@ -230,9 +292,9 @@ Additional test-to-case mappings:
 - **TC-D12**: `book_polling::depth_limits_return_available_levels_and_duplicate_commands_are_idempotent`
   and `book_polling::depth_above_inline_capacity_keeps_sorted_available_levels`.
 - **TC-D31**: `data::empty_daily_page_advances_and_point_window_retains_shared_timestamps`.
-- **TC-D21/TC-D31**: `data::multi_month_history_crosses_empty_dates_and_keeps_earliest_records`.
-- **TC-D21**: `data::oversized_history_preserves_allowance_for_a_smaller_request` rejects oversized
-  windows before spending allowance.
+- **TC-D21/TC-D31**: `data::multi_day_history_crosses_empty_hours_and_keeps_earliest_records`.
+- **TC-D21**: `data::exhausted_history_budget_discards_a_successful_first_page` checks atomic failure
+  when a continuation exceeds the remaining attempt allowance.
 - **TC-D41**: `data::periods_closing_after_now_never_become_historical_bars`,
   `data::complete_calendar_bars_use_the_full_window`, and Python
   `test_public_bar_requests_return_complete_calendar_periods`.
@@ -325,7 +387,7 @@ CARGO_BUILD_JOBS=8 cargo nextest run --locked \
   -E 'test(workload::)' --no-capture
 ```
 
-For `N` markets without retries, bootstrap costs `1 + N` calls, the first round costs `4N`, and later
+For `N` Polymarket outcomes without retries, bootstrap costs `1 + N` calls, the first round costs `4N`, and later
 rounds cost `3N`. Each bar scope loads its period catalog once per connection generation.
 At default ten-second pacing, saturated steady cycles have these minimum start-to-start intervals,
 excluding response time and retries:
@@ -336,7 +398,7 @@ excluding response time and retries:
 | 16      | 17              | 64               | 48               | 480 seconds          |
 | 128     | 129             | 512              | 384              | 3840 seconds         |
 
-The default 100-attempt allowance cannot bootstrap 128 markets. Sixteen markets need at least 160
+The default 100-attempt allowance cannot bootstrap 128 markets. Sixteen Polymarket outcomes need at least 160
 seconds of pacing, beyond the default 120-second bootstrap deadline. Budget at least
 `1 + N + 4N + 3N * R` attempts for `R` later rounds, plus explicit requests and retries, and size deadlines
 for response times. These local measurements do not prove provider throughput or billing; reconnect
@@ -348,8 +410,8 @@ Retention tests cover 128-instrument/bar-type bounds, per-subscribed-list alloca
 Book scopes retain one full valid snapshot per instrument; memory depends on supplied depth.
 
 Large-batch tests cover limits 1000, 1001, and 10000, independent quote/trade caps, exact wire limits,
-serial scheduling, pacing, and in-flight disconnect. Saturation checks pin `DEBUG` diagnostics and
-per-list/OHLCV flags: two short lists are not saturated merely because their combined count exceeds
-one list's cap. Bars reserve an extra running-period slot at limits 1, 1000, 1001, and 10000.
+serial scheduling, pacing, and in-flight disconnect. Saturation checks pin the per-list and OHLCV
+flags and the transition from `WARN` to `DEBUG` for sustained saturation. Two short lists are
+within their limits even when their combined count exceeds one list's cap. Bars reserve an extra running-period slot at limits 1, 1000, 1001, and 10000.
 The ignored `live::bounded_activity_publication_and_reconnect::case_2` tests `poll_limit=10000`, retained
 IDs after reconnect, and quiet shutdown with the same bounded allowance as its default-limit case.

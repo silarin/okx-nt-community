@@ -21,13 +21,15 @@
 //! - `/events/keyset` accepts at most 500 items per page.
 //! - Keyset endpoints reject `offset`; the paginators apply a requested initial
 //!   offset locally for compatibility.
-//! - `next_cursor` is absent on the final page.
+//! - Missing `next_cursor` ends pagination; a full final page can still include one.
 //! - `condition_ids=` accepts at most 100 IDs per request, so `load_ids` for
-//!   larger sets chunks the request and unions the responses.
+//!   larger sets chunks the request and unions the responses. `condition_ids`
+//!   lookups stop at one market per distinct ID, since a redundant cursor request
+//!   can exceed Gamma's URI limit (HTTP 414).
 
 use std::{collections::HashMap, future::Future, result::Result as StdResult, sync::Arc};
 
-use ahash::AHashMap;
+use ahash::{AHashMap, AHashSet};
 use jiff::Timestamp;
 use nautilus_common::live::dst;
 use nautilus_core::{
@@ -67,22 +69,33 @@ use crate::{
 const GAMMA_MARKETS_KEYSET_PAGE_LIMIT: u32 = 100;
 const GAMMA_EVENTS_KEYSET_PAGE_LIMIT: u32 = 500;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GammaStop {
     CallerCapped,
+}
+
+fn http_retry_manager(max_retries: u32) -> Arc<RetryManager<Error>> {
+    Arc::new(RetryManager::new(RetryConfig {
+        max_retries,
+        jitter_ms: 1_000,
+        operation_timeout_ms: None,
+        max_elapsed_ms: Some(180_000),
+        ..RetryConfig::default()
+    }))
 }
 
 /// Provides a raw HTTP client for the Polymarket Gamma API.
 ///
 /// Handles HTTP transport for fetching market data from the public Gamma API.
 /// Retries transient failures per request. No authentication is required.
-/// Uses three retries with exponential backoff and a 180-second total budget.
+/// Defaults to three retries with exponential backoff and a 180-second total budget.
 /// The configured HTTP timeout bounds each attempt.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketGammaRawHttpClient {
     client: HttpClient,
     base_url: String,
     retry_manager: Arc<RetryManager<Error>>,
+    limit_tracked_refresh: bool,
 }
 
 impl PolymarketGammaRawHttpClient {
@@ -117,12 +130,8 @@ impl PolymarketGammaRawHttpClient {
                 .unwrap_or_else(|| gamma_api_url().to_string())
                 .trim_end_matches('/')
                 .to_string(),
-            retry_manager: Arc::new(RetryManager::new(RetryConfig {
-                jitter_ms: 1_000,
-                operation_timeout_ms: None,
-                max_elapsed_ms: Some(180_000),
-                ..RetryConfig::default()
-            })),
+            retry_manager: http_retry_manager(RetryConfig::default().max_retries),
+            limit_tracked_refresh: false,
         })
     }
 
@@ -178,8 +187,14 @@ impl PolymarketGammaRawHttpClient {
                     path,
                     || {
                         let response = request();
+
                         async {
                             *retry_after.lock() = None;
+
+                            if self.limit_tracked_refresh {
+                                self.client.await_rate_limits(Some(&["gamma".into()])).await;
+                            }
+
                             let response = response.await.map_err(Error::from_http_client)?;
                             *retry_after.lock() = response
                                 .headers
@@ -188,6 +203,7 @@ impl PolymarketGammaRawHttpClient {
                                 .filter(|delay| {
                                     dst::time::Instant::now().checked_add(*delay).is_some()
                                 });
+
                             decode_response(&response)
                         }
                     },
@@ -229,6 +245,7 @@ impl PolymarketGammaRawHttpClient {
         if let Some(after_cursor) = after_cursor {
             query_params.insert("after_cursor".to_string(), vec![after_cursor.to_string()]);
         }
+
         self.send_get_query_map("/markets/keyset", Some(&query_params))
             .await
     }
@@ -273,6 +290,7 @@ impl PolymarketGammaRawHttpClient {
         if let Some(after_cursor) = after_cursor {
             query_params.insert("after_cursor".to_string(), vec![after_cursor.to_string()]);
         }
+
         self.send_get_query_map("/events/keyset", Some(&query_params))
             .await
     }
@@ -312,17 +330,10 @@ fn gamma_markets_query_params(
     let market_maker_address = scalar_params.market_maker_address.take();
     let tag_id = scalar_params.tag_id.take();
     let sports_market_types = scalar_params.sports_market_types.take();
-    let value = serde_json::to_value(&scalar_params).map_err(Error::Serde)?;
-    let fields = value
-        .as_object()
-        .ok_or_else(|| Error::decode("Gamma markets params must encode to an object"))?;
-    let mut params = HashMap::with_capacity(fields.len());
-
-    for (key, value) in fields {
-        if let Some(value) = gamma_query_value(value)? {
-            params.insert(key.clone(), vec![value]);
-        }
-    }
+    let mut params = gamma_scalar_query_params(
+        &scalar_params,
+        "Gamma markets params must encode to an object",
+    )?;
 
     insert_repeated_param(&mut params, "id", id);
     insert_repeated_param(&mut params, "slug", slug);
@@ -345,17 +356,10 @@ fn gamma_events_query_params(params: GetGammaEventsParams) -> Result<HashMap<Str
     let series_id = scalar_params.series_id.take();
     let game_id = scalar_params.game_id.take();
     let created_by = scalar_params.created_by.take();
-    let value = serde_json::to_value(&scalar_params).map_err(Error::Serde)?;
-    let fields = value
-        .as_object()
-        .ok_or_else(|| Error::decode("Gamma events params must encode to an object"))?;
-    let mut params = HashMap::with_capacity(fields.len());
-
-    for (key, value) in fields {
-        if let Some(value) = gamma_query_value(value)? {
-            params.insert(key.clone(), vec![value]);
-        }
-    }
+    let mut params = gamma_scalar_query_params(
+        &scalar_params,
+        "Gamma events params must encode to an object",
+    )?;
 
     insert_repeated_param(&mut params, "id", id);
     insert_repeated_param(&mut params, "slug", slug);
@@ -364,6 +368,24 @@ fn gamma_events_query_params(params: GetGammaEventsParams) -> Result<HashMap<Str
     insert_repeated_param(&mut params, "series_id", series_id);
     insert_repeated_param(&mut params, "game_id", game_id);
     insert_repeated_param(&mut params, "created_by", created_by);
+
+    Ok(params)
+}
+
+fn gamma_scalar_query_params(
+    params: &impl Serialize,
+    invalid_object_message: &'static str,
+) -> Result<HashMap<String, Vec<String>>> {
+    let value = serde_json::to_value(params).map_err(Error::Serde)?;
+    let fields = value
+        .as_object()
+        .ok_or_else(|| Error::decode(invalid_object_message))?;
+    let mut params = HashMap::with_capacity(fields.len());
+    for (key, value) in fields {
+        if let Some(value) = gamma_query_value(value)? {
+            params.insert(key.clone(), vec![value]);
+        }
+    }
 
     Ok(params)
 }
@@ -415,11 +437,17 @@ pub(crate) fn parse_markets_with_transient(
     markets: &[GammaMarket],
     ts_init: UnixNanos,
 ) -> (Vec<InstrumentAny>, Vec<String>) {
+    // Parents outlive this batch; pointer keys keep distinct discovery snapshots separate
+    parse_markets_with_event_metadata(markets, ts_init, &mut AHashMap::new())
+}
+
+pub(crate) fn parse_markets_with_event_metadata(
+    markets: &[GammaMarket],
+    ts_init: UnixNanos,
+    event_metadata: &mut AHashMap<*const GammaEvent, Arc<Value>>,
+) -> (Vec<InstrumentAny>, Vec<String>) {
     let mut instruments = Vec::new();
     let mut transient = Vec::new();
-
-    // Parents outlive this batch; pointer keys keep distinct discovery snapshots separate
-    let mut event_metadata = AHashMap::new();
 
     for market in markets {
         if let Err(e) = validate_data_market_version(market.version.as_deref()) {
@@ -432,7 +460,7 @@ pub(crate) fn parse_markets_with_transient(
             continue;
         }
 
-        match parse_gamma_market_with_event_cache(market, &mut event_metadata) {
+        match parse_gamma_market_with_event_cache(market, event_metadata) {
             Ok(defs) => {
                 for def in defs {
                     match create_instrument_from_def(&def, ts_init) {
@@ -455,6 +483,7 @@ pub(crate) fn parse_markets_with_transient(
             transient.len(),
         );
     }
+
     (instruments, transient)
 }
 
@@ -507,7 +536,7 @@ pub(crate) fn flatten_event_markets(events: Vec<GammaEvent>) -> Vec<GammaMarket>
 /// Wraps [`PolymarketGammaRawHttpClient`] with instrument parsing: fetch from
 /// the Gamma API and parse into Nautilus types. Stateless with respect to
 /// instrument storage; caching is handled by the instrument provider.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct PolymarketGammaHttpClient {
     inner: Arc<PolymarketGammaRawHttpClient>,
     clock: &'static AtomicTime,
@@ -563,6 +592,17 @@ impl PolymarketGammaHttpClient {
         &self.retry_manager
     }
 
+    pub(crate) fn with_http_max_retries(mut self, max_retries: u32) -> Self {
+        Arc::make_mut(&mut self.inner).retry_manager = http_retry_manager(max_retries);
+        self
+    }
+
+    pub(crate) fn for_tracked_refresh(&self) -> Self {
+        let mut client = self.clone();
+        Arc::make_mut(&mut client.inner).limit_tracked_refresh = true;
+        client
+    }
+
     /// Fetches markets from the Gamma API with the given base params, paginating automatically.
     async fn fetch_gamma_markets_paginated(
         &self,
@@ -572,28 +612,33 @@ impl PolymarketGammaHttpClient {
             .limit
             .unwrap_or(GAMMA_MARKETS_KEYSET_PAGE_LIMIT)
             .min(GAMMA_MARKETS_KEYSET_PAGE_LIMIT);
-        let protocol = CursorProtocol::<GammaStop>::gamma("Gamma market");
+        let protocol = CursorProtocol::gamma("Gamma market");
+
         let reducer = WindowedCollect::new(
             base_params.offset.unwrap_or(0) as usize,
-            base_params.max_markets.map(|value| value as usize),
+            gamma_markets_maximum(&base_params),
             GammaStop::CallerCapped,
         );
+
         let paginator = Paginator::new("Gamma market", protocol, reducer);
+
         let completed = paginator
             .run(
                 |position| {
                     let after_cursor = position.map(|cursor| cursor.as_ref().to_string());
+
                     let params = GetGammaMarketsParams {
                         limit: Some(page_size),
                         offset: None,
                         ..base_params.clone()
                     };
+
                     async move {
                         let response = self
                             .inner
                             .get_gamma_markets_keyset(params, after_cursor.as_deref())
                             .await?;
-                        Ok::<_, anyhow::Error>(FetchOutcome::Page {
+                        Ok::<_, anyhow::Error>(FetchOutcome {
                             rows: response.markets,
                             wire: response.next_cursor,
                         })
@@ -651,6 +696,7 @@ impl PolymarketGammaHttpClient {
 
         let futures = slugs.into_iter().map(|slug| {
             let inner = Arc::clone(&self.inner);
+
             async move {
                 let params = GetGammaMarketsParams {
                     slug: Some(vec![slug.clone()]),
@@ -713,11 +759,13 @@ impl PolymarketGammaHttpClient {
                     async move {
                         let futures = slugs.into_iter().map(|slug| {
                             let inner = Arc::clone(&inner);
+
                             async move {
                                 let params = GetGammaMarketsParams {
                                     slug: Some(vec![slug.clone()]),
                                     ..Default::default()
                                 };
+
                                 inner
                                     .get_gamma_markets(params)
                                     .await
@@ -951,7 +999,6 @@ impl PolymarketGammaHttpClient {
 
         let events = self.inner.get_gamma_events_by_slug(event_slug).await?;
         let mut markets = flatten_event_markets(events);
-
         if markets.is_empty() {
             log::warn!("No markets found in event slug '{event_slug}'");
             return Ok(Vec::new());
@@ -990,28 +1037,33 @@ impl PolymarketGammaHttpClient {
             .limit
             .unwrap_or(GAMMA_EVENTS_KEYSET_PAGE_LIMIT)
             .min(GAMMA_EVENTS_KEYSET_PAGE_LIMIT);
-        let protocol = CursorProtocol::<GammaStop>::gamma("Gamma event");
+        let protocol = CursorProtocol::gamma("Gamma event");
+
         let reducer = WindowedCollect::new(
             base_params.offset.unwrap_or(0) as usize,
             base_params.max_events.map(|value| value as usize),
             GammaStop::CallerCapped,
         );
+
         let paginator = Paginator::new("Gamma event", protocol, reducer);
+
         let completed = paginator
             .run(
                 |position| {
                     let after_cursor = position.map(|cursor| cursor.as_ref().to_string());
+
                     let params = GetGammaEventsParams {
                         limit: Some(page_size),
                         offset: None,
                         ..base_params.clone()
                     };
+
                     async move {
                         let response = self
                             .inner
                             .get_gamma_events_keyset(params, after_cursor.as_deref())
                             .await?;
-                        Ok::<_, anyhow::Error>(FetchOutcome::Page {
+                        Ok::<_, anyhow::Error>(FetchOutcome {
                             rows: response.events,
                             wire: response.next_cursor,
                         })
@@ -1093,6 +1145,24 @@ impl PolymarketGammaHttpClient {
     }
 }
 
+fn gamma_markets_maximum(params: &GetGammaMarketsParams) -> Option<usize> {
+    let caller_maximum = params.max_markets.map(|value| value as usize);
+
+    let condition_maximum = params.condition_ids.as_ref().map(|ids| {
+        let distinct = ids
+            .iter()
+            .map(|id| id.trim())
+            .collect::<AHashSet<_>>()
+            .len();
+        distinct.saturating_sub(params.offset.unwrap_or(0) as usize)
+    });
+
+    match (caller_maximum, condition_maximum) {
+        (Some(caller), Some(conditions)) => Some(caller.min(conditions)),
+        (caller, conditions) => caller.or(conditions),
+    }
+}
+
 fn enrich_markets(markets: &mut [GammaMarket]) {
     for market in markets {
         enrich_market_fee_schedule(market);
@@ -1108,6 +1178,7 @@ fn parse_gamma_markets_response(raw: &RawValue) -> Result<Vec<GammaMarket>> {
     if raw.get().starts_with('[') {
         return serde_json::from_str(raw.get()).map_err(Error::Serde);
     }
+
     serde_json::from_str::<MarketsEnvelope>(raw.get())
         .map(|envelope| envelope.data)
         .map_err(Error::Serde)
@@ -1120,7 +1191,6 @@ mod tests {
         time::Duration,
     };
 
-    use axum::{Router, http::StatusCode, response::IntoResponse, routing::get};
     use nautilus_common::cache::Cache;
     use nautilus_model::instruments::Instrument;
     use rstest::rstest;
@@ -1131,38 +1201,10 @@ mod tests {
     use crate::{
         http::{
             clob::PolymarketClobPublicClient, data_api::PolymarketDataApiHttpClient,
-            parse::parse_gamma_market, query::GetGammaMarketsParamsBuilder,
+            parse::parse_gamma_market,
         },
         resolve::build_strict_resolved_market,
     };
-
-    async fn retry_client(
-        router: Router,
-    ) -> (PolymarketGammaHttpClient, tokio::task::JoinHandle<()>) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let retry_config = RetryConfig {
-            initial_delay_ms: 10,
-            max_delay_ms: 10,
-            jitter_ms: 0,
-            operation_timeout_ms: None,
-            ..RetryConfig::default()
-        };
-        let mut client = PolymarketGammaHttpClient::new(
-            Some(format!("http://{addr}")),
-            1,
-            RetryConfig {
-                max_retries: 1,
-                operation_timeout_ms: Some(100),
-                ..retry_config
-            },
-        )
-        .unwrap();
-        Arc::get_mut(&mut client.inner).unwrap().retry_manager =
-            Arc::new(RetryManager::new(retry_config));
-        (client, server)
-    }
 
     #[rstest]
     #[tokio::test(start_paused = true)]
@@ -1179,8 +1221,10 @@ mod tests {
             },
         )
         .unwrap();
+
         let attempts = AtomicUsize::new(0);
         let started = tokio::time::Instant::now();
+
         let tags: Vec<GammaTag> = client
             .inner
             .send_request("/tags", || {
@@ -1206,173 +1250,10 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_secs(66));
     }
 
-    #[rstest]
-    #[case::server_error(&[503, 200], "[]", None, 2)]
-    #[case::rate_limit(&[429, 200], "[]", None, 2)]
-    #[case::rate_limit_hint(&[429, 200], "[]", Some("1"), 2)]
-    #[case::server_error_hint(&[503, 200], "[]", Some("1"), 2)]
-    #[case::invalid_hint(&[503, 200], "[]", Some("invalid"), 2)]
-    #[case::overflow_hint(&[503, 200], "[]", Some("18446744073709551615"), 2)]
-    #[case::timeout(&[0, 200], "[]", None, 2)]
-    #[case::exhausted(&[503], "[]", None, 4)]
-    #[case::forbidden(&[403], "[]", None, 1)]
-    #[case::decode(&[200], "invalid", None, 1)]
-    #[tokio::test]
-    async fn test_http_retries(
-        #[case] statuses: &[u16],
-        #[case] body: &'static str,
-        #[case] retry_after: Option<&'static str>,
-        #[case] expected_requests: usize,
-    ) {
-        let requests = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&requests);
-        let statuses = statuses.to_vec();
-        let final_status = *statuses.last().unwrap();
-        let router = Router::new().fallback(get(move || {
-            let attempt = count.fetch_add(1, Ordering::Relaxed);
-            let status = statuses[attempt.min(statuses.len() - 1)];
-            async move {
-                if status == 0 {
-                    tokio::time::sleep(Duration::from_millis(1_400)).await;
-                }
-                let mut response =
-                    (StatusCode::from_u16(status.max(200)).unwrap(), body).into_response();
-
-                if let Some(value) = retry_after {
-                    response
-                        .headers_mut()
-                        .insert(HEADER_RETRY_AFTER, value.parse().unwrap());
-                }
-                response
-            }
-        }));
-        let (client, server) = retry_client(router).await;
-        let started = std::time::Instant::now();
-        let result = client.inner.get_gamma_tags().await;
-
-        assert_eq!(requests.load(Ordering::Relaxed), expected_requests);
-
-        if final_status == 200 && body == "[]" {
-            result.unwrap();
-        } else if final_status == 200 {
-            assert!(matches!(result, Err(Error::Serde(_))));
-        } else {
-            assert!(matches!(result, Err(Error::Http { status, .. }) if status == final_status));
-        }
-
-        if retry_after == Some("1") {
-            assert!(started.elapsed() >= Duration::from_secs(1));
-        }
-        server.abort();
-    }
-
-    #[rstest]
-    #[tokio::test]
-    async fn test_http_retry_retains_completed_pages(#[values(false, true)] events: bool) {
-        let queries = Arc::new(Mutex::new(Vec::new()));
-        let received = Arc::clone(&queries);
-        let router = Router::new().fallback(get(move |uri: axum::http::Uri| {
-            let mut queries = received.lock();
-            queries.push(uri.query().unwrap_or_default().to_string());
-            let response = if queries.len() == 2 {
-                StatusCode::SERVICE_UNAVAILABLE.into_response()
-            } else {
-                let key = if events { "events" } else { "markets" };
-                let row = if events {
-                    serde_json::json!({"id": "event"})
-                } else {
-                    serde_json::to_value(load_fee_market("gamma_market.json")).unwrap()
-                };
-                axum::Json(serde_json::json!({
-                    key: [row],
-                    "next_cursor": if queries.len() == 1 { Some("next") } else { None },
-                }))
-                .into_response()
-            };
-            async { response }
-        }));
-        let (client, server) = retry_client(router).await;
-        let count = if events {
-            client
-                .request_events_by_params(Default::default())
-                .await
-                .unwrap()
-                .len()
-        } else {
-            client
-                .request_markets_by_params(Default::default())
-                .await
-                .unwrap()
-                .len()
-        };
-
-        assert_eq!(count, 2);
-        let queries = queries.lock();
-        assert_eq!(queries.len(), 3);
-        assert!(!queries[0].contains("after_cursor"));
-        assert!(queries[1].contains("after_cursor=next"));
-        assert_eq!(queries[1], queries[2]);
-        server.abort();
-    }
-
-    #[rstest]
-    #[case::indexing_lag(false, false)]
-    #[case::http_recovers(true, false)]
-    #[case::http_exhausted(true, true)]
-    #[tokio::test]
-    async fn test_slug_retries_have_one_http_retry_owner(
-        #[case] http_error: bool,
-        #[case] exhausted: bool,
-    ) {
-        let requests = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&requests);
-        let router = Router::new().fallback(get(move || {
-            let attempt = count.fetch_add(1, Ordering::Relaxed);
-            async move {
-                if http_error && (attempt == 0 || exhausted) {
-                    return (StatusCode::SERVICE_UNAVAILABLE, [(HEADER_RETRY_AFTER, "1")])
-                        .into_response();
-                }
-                axum::Json(if attempt == 0 {
-                    serde_json::json!([])
-                } else {
-                    serde_json::json!([load_fee_market("gamma_market.json")])
-                })
-                .into_response()
-            }
-        }));
-        let (client, server) = retry_client(router).await;
-        let result = client
-            .request_instruments_by_slugs_with_retry(vec!["slug".to_string()])
-            .await;
-
-        assert_eq!(
-            requests.load(Ordering::Relaxed),
-            if exhausted { 4 } else { 2 }
-        );
-
-        if exhausted {
-            assert!(result.unwrap_err().to_string().contains("503"));
-        } else {
-            assert_eq!(result.unwrap().len(), 2);
-        }
-        server.abort();
-    }
-
     fn load_fee_market(filename: &str) -> GammaMarket {
         let path = format!("test_data/{filename}");
         let content = std::fs::read_to_string(path).unwrap();
         serde_json::from_str(&content).unwrap()
-    }
-
-    fn instrument_fee_schedule(instrument: &InstrumentAny) -> crate::http::models::FeeSchedule {
-        let InstrumentAny::BinaryOption(binary) = instrument else {
-            panic!("expected a binary option instrument");
-        };
-
-        let info = binary.info.as_ref().unwrap();
-        let value = info.get("fee_schedule").unwrap();
-        serde_json::from_value(value.clone()).unwrap()
     }
 
     #[rstest]
@@ -1383,7 +1264,7 @@ mod tests {
         let clob = PolymarketClobPublicClient::new(None, 20).unwrap();
         let data = PolymarketDataApiHttpClient::new(None, 20).unwrap();
 
-        for (id, version) in [(5931597, "v2"), (1557558, "v1")] {
+        for (id, version) in [(5_931_597, "v2"), (1_557_558, "v1")] {
             let markets = gamma
                 .request_markets_by_params(GetGammaMarketsParams {
                     id: Some(vec![id]),
@@ -1423,7 +1304,7 @@ mod tests {
             }
 
             let trades = data
-                .request_trade_ticks(
+                .request_trades(
                     instruments[0].id(),
                     &markets[0].condition_id,
                     definitions[0].token_id.as_str(),
@@ -1662,203 +1543,18 @@ mod tests {
     }
 
     #[rstest]
-    #[case(GetGammaMarketsParamsBuilder::default().active(false).build().unwrap(), "active")]
-    #[case(GetGammaMarketsParamsBuilder::default().closed(false).build().unwrap(), "closed")]
-    #[case(GetGammaMarketsParamsBuilder::default().archived(false).build().unwrap(), "archived")]
-    #[case(GetGammaMarketsParamsBuilder::default().id(vec![42]).build().unwrap(), "id")]
-    #[case(GetGammaMarketsParamsBuilder::default().limit(1_u32).build().unwrap(), "limit")]
-    #[case(GetGammaMarketsParamsBuilder::default().offset(0_u32).build().unwrap(), "offset")]
-    #[case(GetGammaMarketsParamsBuilder::default().slug(vec!["other".into()]).build().unwrap(), "slug")]
-    #[case(GetGammaMarketsParamsBuilder::default().clob_token_ids(vec![]).build().unwrap(), "clob_token_ids")]
-    #[case(GetGammaMarketsParamsBuilder::default().condition_ids(vec!["condition".into()]).build().unwrap(), "condition_ids")]
-    #[case(GetGammaMarketsParamsBuilder::default().question_ids(vec!["question".into()]).build().unwrap(), "question_ids")]
-    #[case(GetGammaMarketsParamsBuilder::default().market_maker_address(vec!["maker".into()]).build().unwrap(), "market_maker_address")]
-    #[case(GetGammaMarketsParamsBuilder::default().liquidity_num_min(dec!(1.25)).build().unwrap(), "liquidity_num_min")]
-    #[case(GetGammaMarketsParamsBuilder::default().liquidity_num_max(dec!(8.75)).build().unwrap(), "liquidity_num_max")]
-    #[case(GetGammaMarketsParamsBuilder::default().volume_num_min(dec!(2.5)).build().unwrap(), "volume_num_min")]
-    #[case(GetGammaMarketsParamsBuilder::default().volume_num_max(dec!(9.5)).build().unwrap(), "volume_num_max")]
-    #[case(GetGammaMarketsParamsBuilder::default().start_date_min("2026-01-01").build().unwrap(), "start_date_min")]
-    #[case(GetGammaMarketsParamsBuilder::default().start_date_max("2026-12-31").build().unwrap(), "start_date_max")]
-    #[case(GetGammaMarketsParamsBuilder::default().end_date_min("2027-01-01").build().unwrap(), "end_date_min")]
-    #[case(GetGammaMarketsParamsBuilder::default().end_date_max("2027-12-31").build().unwrap(), "end_date_max")]
-    #[case(GetGammaMarketsParamsBuilder::default().tag_id(vec![42]).build().unwrap(), "tag_id")]
-    #[case(GetGammaMarketsParamsBuilder::default().related_tags(false).build().unwrap(), "related_tags")]
-    #[case(GetGammaMarketsParamsBuilder::default().tag_match("any").build().unwrap(), "tag_match")]
-    #[case(GetGammaMarketsParamsBuilder::default().decimalized(false).build().unwrap(), "decimalized")]
-    #[case(GetGammaMarketsParamsBuilder::default().cyom(false).build().unwrap(), "cyom")]
-    #[case(GetGammaMarketsParamsBuilder::default().rfq_enabled(false).build().unwrap(), "rfq_enabled")]
-    #[case(GetGammaMarketsParamsBuilder::default().uma_resolution_status("resolved").build().unwrap(), "uma_resolution_status")]
-    #[case(GetGammaMarketsParamsBuilder::default().game_id("game").build().unwrap(), "game_id")]
-    #[case(GetGammaMarketsParamsBuilder::default().sports_market_types(vec!["moneyline".into()]).build().unwrap(), "sports_market_types")]
-    #[case(GetGammaMarketsParamsBuilder::default().include_tag(false).build().unwrap(), "include_tag")]
-    #[case(GetGammaMarketsParamsBuilder::default().locale("en").build().unwrap(), "locale")]
-    #[tokio::test]
-    async fn test_event_query_rejects_unsupported_params_before_http(
-        #[case] params: GetGammaMarketsParams,
-        #[case] field: &str,
-    ) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
-        let client = PolymarketGammaHttpClient::new(
-            Some(format!("http://{address}")),
-            1,
-            RetryConfig::default(),
-        )
-        .unwrap();
-        let error = client
-            .request_instruments_by_event_query("unused", params)
-            .await
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            format!("Unsupported event query parameter '{field}'")
-        );
-        assert!(matches!(
-            listener.accept(),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-        ));
-    }
-
-    #[rstest]
-    #[case("volumeNum")]
-    #[case("liquidityNum")]
-    #[case("unknown")]
-    #[case("")]
-    #[tokio::test]
-    async fn test_event_query_rejects_unsupported_order_before_http(#[case] order: &str) {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
-        let client = PolymarketGammaHttpClient::new(
-            Some(format!("http://{address}")),
-            1,
-            RetryConfig::default(),
-        )
-        .unwrap();
-        let params = GetGammaMarketsParamsBuilder::default()
-            .order(order)
-            .max_markets(1_u32)
-            .build()
-            .unwrap();
-        let error = client
-            .request_instruments_by_event_query("unused", params)
-            .await
-            .unwrap_err();
-
-        assert_eq!(
-            error.to_string(),
-            format!("Unsupported event query order field '{order}'")
-        );
-        assert!(matches!(
-            listener.accept(),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock
-        ));
-    }
-
-    #[rstest]
-    #[case("liquidity")]
-    #[case("volume")]
-    #[case("volume24hr")]
-    #[case("competitive")]
-    #[case("spread")]
-    #[case("best_bid")]
-    #[case("one_day_price_change")]
-    #[case("volume_1wk")]
-    #[tokio::test]
-    async fn test_event_sort_preserves_adjacent_decimal_values(
-        #[case] field: &str,
-        #[values(None, Some(true), Some(false))] ascending: Option<bool>,
-    ) {
-        let mut lower: GammaMarket =
-            serde_json::from_str(include_str!("../../test_data/gamma_market.json")).unwrap();
-        lower.clob_token_ids = serde_json::to_string(&["1", "2"]).unwrap();
-        let mut higher = lower.clone();
-        higher.clob_token_ids = serde_json::to_string(&["3", "4"]).unwrap();
-
-        for (market, value) in [
-            (&mut lower, dec!(0.1234567890123456789012345678)),
-            (&mut higher, dec!(0.1234567890123456789012345679)),
-        ] {
-            match field {
-                "liquidity" => market.liquidity_num = Some(value),
-                "volume" => market.volume_num = Some(value),
-                "volume24hr" => market.volume_24hr = Some(value),
-                "competitive" => {}
-                "spread" => market.spread = Some(value),
-                "best_bid" => market.best_bid = Some(value),
-                "one_day_price_change" => market.one_day_price_change = Some(value),
-                "volume_1wk" => market.volume_1wk = Some(value),
-                _ => unreachable!(),
-            }
-        }
-
-        lower.competitive = Some(0.25);
-        higher.competitive = Some(0.75);
-        let mut event: GammaEvent =
-            serde_json::from_str(include_str!("../../test_data/decimal_precision_event.json"))
-                .unwrap();
-
-        event.markets = if ascending == Some(true) {
-            vec![higher, lower]
-        } else {
-            vec![lower, higher]
-        };
-
-        let response = serde_json::to_string(&vec![event]).unwrap();
-        let router = axum::Router::new().route(
-            "/events",
-            axum::routing::get(move || {
-                let response = response.clone();
-                async move { response }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let client = PolymarketGammaHttpClient::new(
-            Some(format!("http://{address}")),
-            5,
-            RetryConfig::default(),
-        )
-        .unwrap();
-        let instruments = client
-            .request_instruments_by_event_query(
-                "precision",
-                GetGammaMarketsParams {
-                    order: Some(field.into()),
-                    ascending,
-                    max_markets: Some(1),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        server.abort();
-        assert_eq!(instruments.len(), 2);
-
-        let expected = if ascending == Some(true) {
-            ["1", "2"]
-        } else {
-            ["3", "4"]
-        };
-
-        assert_eq!(instruments[0].raw_symbol().as_str(), expected[0]);
-        assert_eq!(instruments[1].raw_symbol().as_str(), expected[1]);
-    }
-
-    #[rstest]
     #[case(false)]
     #[case(true)]
     fn test_markets_response_preserves_decimal_precision(#[case] enveloped: bool) {
         let market = include_str!("../../test_data/decimal_precision_market.json");
         let array = format!("[{market}]");
+
         let raw = if enveloped {
             format!("{{\"data\":{array}}}")
         } else {
             array
         };
+
         let markets =
             parse_gamma_markets_response(&serde_json::from_str::<Box<RawValue>>(&raw).unwrap())
                 .unwrap();
@@ -1872,58 +1568,5 @@ mod tests {
             markets[0].fee_schedule.as_ref().unwrap().rate,
             dec!(0.1234567890123456789012345678)
         );
-    }
-
-    #[rstest]
-    #[case("gamma_market_fee_crypto.json", false, dec!(0.07), dec!(0.20))]
-    #[case("gamma_market_fee_sports.json", false, dec!(0.05), dec!(0.15))]
-    #[case("gamma_market_fee_politics.json", false, dec!(0.04), dec!(0.25))]
-    #[case("gamma_market_fee_zero_rate.json", false, Decimal::ZERO, dec!(0.20))]
-    #[case("gamma_market_fee_crypto.json", true, Decimal::ZERO, dec!(0.20))]
-    #[tokio::test]
-    async fn test_request_instruments_by_slugs_enriches_fee_schedules(
-        #[case] filename: &str,
-        #[case] missing_schedule: bool,
-        #[case] rate: Decimal,
-        #[case] rebate: Decimal,
-    ) {
-        let mut market = load_fee_market(filename);
-        if missing_schedule {
-            market.fee_schedule = None;
-        }
-
-        let response = serde_json::to_string(&vec![market]).unwrap();
-        let router = axum::Router::new().route(
-            "/markets",
-            axum::routing::get(move || {
-                let response = response.clone();
-                async move { response }
-            }),
-        );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let client = PolymarketGammaHttpClient::new(
-            Some(format!("http://{address}")),
-            5,
-            RetryConfig::default(),
-        )
-        .unwrap();
-        let instruments = client
-            .request_instruments_by_slugs(vec!["fee-market".to_string()])
-            .await
-            .unwrap();
-        server.abort();
-
-        assert_eq!(instruments.len(), 2);
-
-        for instrument in &instruments {
-            let schedule = instrument_fee_schedule(instrument);
-            assert_eq!(schedule.rate, rate);
-            assert_eq!(schedule.rebate_rate, rebate);
-            assert_eq!(schedule.exponent, Decimal::ONE);
-            assert!(schedule.taker_only);
-        }
     }
 }

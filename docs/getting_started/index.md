@@ -3,7 +3,7 @@
 ## 1. Install
 
 Build OKX NT Community from this repository. First follow the platform and toolchain prerequisites
-in [Environment Setup](../developer_guide/environment_setup.md), including Python 3.13-3.14,
+in [Environment Setup](../developer_guide/environment_setup.md), including Python 3.13-3.15,
 Rust, and `cargo-binstall`. Then:
 
 ```bash
@@ -56,9 +56,9 @@ in-memory data but has no live-trading path.
 :::warning[One node per process]
 Running multiple `BacktestNode` or `LiveNode` instances concurrently in the same
 process is not supported due to global singleton state. Sequential execution with
-proper disposal between runs is supported. A replacement `LiveNode` on the same
-thread also requires dropping the previous node, or releasing all references to
-it in Python, before construction.
+proper disposal between runs is supported. The `LiveNode` construction guard
+applies across all threads. Before building a replacement, drop the previous
+node or release all Python references to it on its owning thread.
 
 See [Processes and threads](../concepts/architecture.md#processes-and-threads) for
 details.
@@ -72,12 +72,12 @@ API level.
 The online documentation shows a subset of examples. For the full set, see the
 repository on GitHub:
 
-| Directory                                                                      | Contains                                              |
-| :----------------------------------------------------------------------------- | :---------------------------------------------------- |
-| [examples/](https://github.com/silarin/okx-nt-community/tree/develop/examples) | Runnable Python examples organized by environment     |
-| [docs/tutorials/](../tutorials/)                                               | Tutorials demonstrating common workflows              |
-| [docs/concepts/](../concepts/)                                                 | Concept guides with illustrative code snippets        |
-| [python/tests/unit/](../../python/tests/unit/)                                 | Unit tests covering core functionality and edge cases |
+| Directory                                                                                               | Contains                                              |
+| :------------------------------------------------------------------------------------------------------ | :---------------------------------------------------- |
+| [examples/](https://github.com/nautechsystems/nautilus_trader/tree/develop/examples)                    | Runnable Python examples organized by environment     |
+| [docs/tutorials/](../tutorials/)                                                                        | Tutorials demonstrating common workflows              |
+| [docs/concepts/](../concepts/)                                                                          | Concept guides with illustrative code snippets        |
+| [python/tests/unit/](https://github.com/nautechsystems/nautilus_trader/tree/develop/python/tests/unit/) | Unit tests covering core functionality and edge cases |
 
 ## Running in Docker
 

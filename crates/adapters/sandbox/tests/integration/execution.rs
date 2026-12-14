@@ -33,8 +33,9 @@ use nautilus_common::{
     messages::{
         ExecutionEvent,
         execution::{
-            BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder, ModifyOrder,
-            SubmitOrder, SubmitOrderList, TradingCommand,
+            BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
+            GenerateOrderStatusReportBuilder, GenerateOrderStatusReportsBuilder, ModifyOrder,
+            QueryAccount, SubmitOrder, SubmitOrderList, TradingCommand,
         },
     },
     msgbus::{
@@ -56,6 +57,7 @@ use nautilus_execution::python::{
 use nautilus_execution::{
     client::core::ExecutionClientCore,
     engine::ExecutionEngine,
+    matching_engine::config::OrderPriorityResetPolicy,
     models::{
         fee::{
             FeeModel, FeeModelAny, FeeModelHandle, MakerTakerFeeModel, ProbabilityPriceFeeModel,
@@ -67,7 +69,7 @@ use nautilus_execution::{
 use nautilus_live::manager::{ExecutionManager, ExecutionManagerConfig};
 use nautilus_model::{
     accounts::{
-        AccountAny, MarginAccount,
+        AccountAny, BettingAccount, CashAccount, MarginAccount,
         margin_model::{LeveragedMarginModel, MarginModel, MarginModelAny, StandardMarginModel},
     },
     data::{
@@ -77,24 +79,31 @@ use nautilus_model::{
     enums::{
         AccountType, AggressorSide, BookType, ContingencyType, InstrumentCloseType, LiquiditySide,
         MarketStatusAction, OmsType, OrderSide, OrderStatus, OrderType, PositionSide, RecordFlag,
-        TimeInForce,
+        TimeInForce, TrailingOffsetType, TriggerType,
     },
     events::{
         AccountState, OrderDenied, OrderEventAny, OrderEventType, OrderFilled, OrderPendingCancel,
-        OrderPendingUpdate, PositionClosed, PositionEvent, account::stubs::margin_account_state,
+        OrderPendingUpdate, PositionClosed, PositionEvent,
+        account::stubs::margin_account_state,
+        order::spec::{OrderCanceledSpec, OrderTriggeredSpec},
     },
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, OrderListId, PositionId, StrategyId,
         TradeId, TraderId, Venue, VenueOrderId,
     },
     instruments::{
-        CryptoPerpetual, Instrument, InstrumentAny,
-        stubs::{binary_option, crypto_perpetual_ethusdt, futures_contract_es},
+        BettingInstrument, CryptoPerpetual, CurrencyPair, Instrument, InstrumentAny,
+        stubs::{
+            betting, binary_option, crypto_perpetual_ethusdt, currency_pair_btcusdt,
+            futures_contract_es,
+        },
     },
     orders::{Order, OrderAny, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
     position::Position,
-    types::{Currency, Money, Price, Quantity},
+    reports::OrderStatusReport,
+    types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
+use nautilus_portfolio::Portfolio;
 use nautilus_sandbox::{
     SandboxExecutionClient, SandboxExecutionClientConfig, SandboxExecutionClientFactory,
 };
@@ -168,6 +177,7 @@ fn create_config(
         use_market_order_acks: false,
         oto_full_trigger: false,
         price_protection_points: 0,
+        order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
     }
 }
 
@@ -996,7 +1006,7 @@ fn mark_pending_update(
 /// The commands deferred by a leg other than the insert leg. `Cancel`, `Modify`, `BatchCancel` and
 /// `BatchModify` additionally share the no-engine guard in `apply_trading_command`; `CancelAll` does
 /// not, since it names no order the venue could reject.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum DeferredCommand {
     Cancel,
     Modify,
@@ -2267,7 +2277,7 @@ fn test_seeded_fill_model_is_shared_across_instruments(
     setup_order_event_handler();
 
     // Seed 42's first two draws match; pick a seed where shared vs cloned From() diverge.
-    let seed = (0u64..64)
+    let seed = (0_u64..64)
         .find(|&seed| {
             first_two_shared_limit_fills(seed) != first_fills_from_independent_handles(seed)
         })
@@ -2634,6 +2644,7 @@ fn test_client_start_restore_fills_only_remaining_quantity(
     trader_id: TraderId,
     account_id: AccountId,
     instrument: InstrumentAny,
+    #[values(LiquiditySide::Maker, LiquiditySide::Taker)] liquidity_side: LiquiditySide,
 ) {
     *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
 
@@ -2663,7 +2674,7 @@ fn test_client_start_restore_fills_only_remaining_quantity(
         None,
         Some(Price::from("100.00")),
         Some(Quantity::from("0.400")),
-        None,
+        Some(liquidity_side),
         None,
         Some(UnixNanos::from(2)),
         Some(account_id),
@@ -2715,6 +2726,7 @@ fn test_client_start_restore_fills_only_remaining_quantity(
         Quantity::from("0.600"),
         "fill must cap at the remaining leaves quantity, not the original order quantity",
     );
+    assert_eq!(restore_fills[0].liquidity_side, liquidity_side);
     assert!(
         !fill_events
             .iter()
@@ -2828,6 +2840,611 @@ async fn test_client_connect(mut execution_client: SandboxExecutionClient) {
 
     assert!(result.is_ok());
     assert!(execution_client.is_connected());
+}
+
+/// A margin account restored from the cache, as after a restart with `load_cache=True`:
+/// fees have been paid and an open order holds margin.
+fn restored_margin_account_state(
+    account_id: AccountId,
+    instrument_id: InstrumentId,
+) -> AccountState {
+    let usd = Currency::USD();
+    AccountState::new(
+        account_id,
+        AccountType::Margin,
+        vec![AccountBalance::new(
+            Money::from("99960.50 USD"),
+            Money::from("8019.40 USD"),
+            Money::from("91941.10 USD"),
+        )],
+        vec![
+            MarginBalance::new(
+                Money::from("7899.40 USD"),
+                Money::from("3949.70 USD"),
+                Some(instrument_id),
+            ),
+            MarginBalance::new(Money::from("120 USD"), Money::from("60 USD"), None),
+        ],
+        false,
+        UUID4::new(),
+        0.into(),
+        0.into(),
+        Some(usd),
+    )
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_client_connect_without_cached_account_uses_starting_balances(
+    trader_id: TraderId,
+    account_id: AccountId,
+    venue: Venue,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let context = create_test_context(trader_id, account_id, venue);
+    setup_account_state_handler(context.cache.clone());
+
+    let mut client = context.client;
+    client.connect().await.unwrap();
+
+    let account = context.cache.borrow().account(&account_id).unwrap().clone();
+    let usd = Currency::USD();
+    let balance = account.balances()[&usd];
+    assert_eq!(balance.total, Money::new(100_000.0, usd));
+    assert_eq!(balance.locked, Money::zero(usd));
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_client_connect_resumes_cached_account_state(
+    trader_id: TraderId,
+    account_id: AccountId,
+    venue: Venue,
+    instrument: InstrumentAny,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let context = create_test_context(trader_id, account_id, venue);
+    let restored = restored_margin_account_state(account_id, instrument.id());
+    context
+        .cache
+        .borrow_mut()
+        .add_account(MarginAccount::new(restored.clone(), false).into())
+        .unwrap();
+    setup_account_state_handler(context.cache.clone());
+
+    let mut client = context.client;
+    client.connect().await.unwrap();
+
+    let account = context.cache.borrow().account(&account_id).unwrap().clone();
+    let usd = Currency::USD();
+    let events = account.events();
+    assert_eq!(events.len(), 2, "connect should emit one account state");
+    assert_eq!(events[1].balances, restored.balances);
+    assert_eq!(events[1].margins, restored.margins);
+    assert_eq!(account.balances()[&usd], restored.balances[0]);
+    let AccountAny::Margin(margin) = account else {
+        panic!("expected margin account");
+    };
+    assert_eq!(
+        margin.margins.values().copied().collect::<Vec<_>>(),
+        restored.margins[..1]
+    );
+    assert_eq!(
+        margin.account_margins.values().copied().collect::<Vec<_>>(),
+        restored.margins[1..]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_client_query_account_keeps_cached_margins(
+    trader_id: TraderId,
+    account_id: AccountId,
+    venue: Venue,
+    instrument: InstrumentAny,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let context = create_test_context(trader_id, account_id, venue);
+    let restored = restored_margin_account_state(account_id, instrument.id());
+    context
+        .cache
+        .borrow_mut()
+        .add_account(MarginAccount::new(restored.clone(), false).into())
+        .unwrap();
+    setup_account_state_handler(context.cache.clone());
+
+    let client = context.client;
+    query_sandbox_account(&client, trader_id, account_id);
+
+    let account = context.cache.borrow().account(&account_id).unwrap().clone();
+    let events = account.events();
+    assert_eq!(events.len(), 2, "query should emit one account state");
+    assert_eq!(events[1].balances, restored.balances);
+    assert_eq!(events[1].margins, restored.margins);
+
+    let AccountAny::Margin(margin) = account else {
+        panic!("expected margin account");
+    };
+    assert_eq!(
+        margin.margins.values().copied().collect::<Vec<_>>(),
+        restored.margins[..1]
+    );
+    assert_eq!(
+        margin.account_margins.values().copied().collect::<Vec<_>>(),
+        restored.margins[1..]
+    );
+}
+
+#[rstest]
+#[case::disconnected(true)]
+#[case::connected(false)]
+#[tokio::test]
+async fn test_client_reset_reconnects_with_starting_balances(
+    trader_id: TraderId,
+    account_id: AccountId,
+    venue: Venue,
+    instrument: InstrumentAny,
+    #[case] disconnect_before_reset: bool,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let context = create_test_context(trader_id, account_id, venue);
+    let restored = restored_margin_account_state(account_id, instrument.id());
+    context
+        .cache
+        .borrow_mut()
+        .add_account(MarginAccount::new(restored, false).into())
+        .unwrap();
+    setup_account_state_handler(context.cache.clone());
+
+    let mut client = context.client;
+    client.connect().await.unwrap();
+    if disconnect_before_reset {
+        client.disconnect().await.unwrap();
+    }
+
+    client.reset();
+    assert!(!client.is_connected());
+    client.connect().await.unwrap();
+
+    let usd = Currency::USD();
+    let starting = AccountBalance::new(
+        Money::from("100000 USD"),
+        Money::zero(usd),
+        Money::from("100000 USD"),
+    );
+    let account = context.cache.borrow().account(&account_id).unwrap().clone();
+    let events = account.events();
+    assert_eq!(
+        events.len(),
+        3,
+        "each connect should emit one account state"
+    );
+    assert_eq!(events[2].balances, vec![starting]);
+    assert!(events[2].margins.is_empty());
+    assert_eq!(account.balances()[&usd], starting);
+    let AccountAny::Margin(margin) = account else {
+        panic!("expected margin account");
+    };
+    assert!(margin.margins.is_empty());
+    assert!(margin.account_margins.is_empty());
+
+    // The reset applies once: a later reconnect reports the cached account again
+    let later = restored_margin_account_state(account_id, instrument.id());
+    context
+        .cache
+        .borrow_mut()
+        .update_account_state(&later)
+        .unwrap();
+    client.disconnect().await.unwrap();
+    client.connect().await.unwrap();
+
+    let account = context.cache.borrow().account(&account_id).unwrap().clone();
+    let last = account.last_event().unwrap();
+    assert_eq!(last.balances, later.balances);
+    assert_eq!(last.margins, later.margins);
+}
+
+#[rstest]
+#[case::instrument_margin(true)]
+#[case::account_wide_margin(false)]
+#[tokio::test]
+async fn test_client_reset_clears_margin_without_balances(
+    trader_id: TraderId,
+    account_id: AccountId,
+    venue: Venue,
+    instrument: InstrumentAny,
+    #[case] instrument_scoped: bool,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+
+    let context = create_test_context_with(trader_id, account_id, venue, |config| {
+        config.starting_balances.clear();
+    });
+
+    let mut restored = restored_margin_account_state(account_id, instrument.id());
+    restored.balances.clear();
+    restored
+        .margins
+        .retain(|margin| margin.instrument_id.is_some() == instrument_scoped);
+    context
+        .cache
+        .borrow_mut()
+        .add_account(MarginAccount::new(restored, false).into())
+        .unwrap();
+    setup_account_state_handler(context.cache.clone());
+
+    let mut client = context.client;
+    client.reset();
+    client.connect().await.unwrap();
+    query_sandbox_account(&client, trader_id, account_id);
+
+    let account = context.cache.borrow().account_owned(&account_id).unwrap();
+    let events = account.events();
+    let zero = Money::zero(Currency::USD());
+    let starting = AccountBalance::new(zero, zero, zero);
+    assert_eq!(
+        events.len(),
+        3,
+        "connect and query should each emit a state"
+    );
+    assert_eq!(events[1].balances, vec![starting]);
+    assert_eq!(events[2].balances, vec![starting]);
+    assert!(events[1].margins.is_empty());
+    assert!(events[2].margins.is_empty());
+    assert_eq!(account.balances()[&Currency::USD()], starting);
+
+    let AccountAny::Margin(margin) = account else {
+        panic!("expected margin account");
+    };
+
+    assert!(margin.margins.is_empty());
+    assert!(margin.account_margins.is_empty());
+}
+
+#[rstest]
+#[case::cash(AccountType::Cash, false)]
+#[case::betting(AccountType::Betting, false)]
+#[case::cash_retry_after_missing_endpoint(AccountType::Cash, true)]
+#[tokio::test]
+async fn test_client_reset_query_keeps_starting_balances(
+    trader_id: TraderId,
+    account_id: AccountId,
+    venue: Venue,
+    instrument: InstrumentAny,
+    #[case] account_type: AccountType,
+    #[case] missing_endpoint: bool,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let context = create_test_context_with(trader_id, account_id, venue, |config| {
+        config.account_type = account_type;
+        config.base_currency = None;
+    });
+    let restored = AccountState::new(
+        account_id,
+        account_type,
+        vec![
+            AccountBalance::new(
+                Money::from("99990.00 USD"),
+                Money::from("0 USD"),
+                Money::from("99990.00 USD"),
+            ),
+            AccountBalance::new(
+                Money::from("2 BTC"),
+                Money::from("0 BTC"),
+                Money::from("2 BTC"),
+            ),
+        ],
+        vec![],
+        false,
+        UUID4::new(),
+        0.into(),
+        0.into(),
+        None,
+    );
+    let reservation = Money::from("1000.00 USD");
+    let btc_reservation = Money::from("1 BTC");
+    let account = match account_type {
+        AccountType::Cash => {
+            let mut cash = CashAccount::new(restored, false, false);
+            cash.update_balance_locked(instrument.id(), reservation)
+                .unwrap();
+            cash.update_balance_locked(instrument.id(), btc_reservation)
+                .unwrap();
+            AccountAny::Cash(cash)
+        }
+        AccountType::Betting => {
+            let mut betting = BettingAccount::new(restored, false);
+            betting
+                .update_balance_locked(instrument.id(), reservation)
+                .unwrap();
+            betting
+                .update_balance_locked(instrument.id(), btc_reservation)
+                .unwrap();
+            AccountAny::Betting(betting)
+        }
+        _ => unreachable!(),
+    };
+    context.cache.borrow_mut().add_account(account).unwrap();
+    setup_account_state_handler(context.cache.clone());
+
+    let mut client = context.client;
+    context.test_clock.borrow_mut().set_time(100.into());
+    client.connect().await.unwrap();
+    client.disconnect().await.unwrap();
+    client.reset();
+
+    if missing_endpoint {
+        *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+        let error = client.connect().await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Sandbox reset account state was not applied for {account_id}")
+        );
+        assert!(!client.is_connected());
+        setup_account_state_handler(context.cache.clone());
+    }
+
+    query_sandbox_account(&client, trader_id, account_id);
+    context.test_clock.borrow_mut().set_time(10.into());
+    client.connect().await.unwrap();
+    query_sandbox_account(&client, trader_id, account_id);
+
+    let cache = context.cache.borrow();
+    let account = cache.account(&account_id).unwrap();
+    let events = account.events();
+    let starting = AccountBalance::new(
+        Money::from("100000.00 USD"),
+        Money::from("0 USD"),
+        Money::from("100000.00 USD"),
+    );
+    let zero = Money::zero(Currency::BTC());
+    let cleared = AccountBalance::new(zero, zero, zero);
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[1].balances[0].locked, reservation);
+    assert_eq!(events[1].balances[1].locked, btc_reservation);
+    assert_eq!(events[2].balances, events[1].balances);
+    assert_eq!(events[3].balances, vec![starting, cleared]);
+    assert_eq!(events[4].balances, vec![starting, cleared]);
+    assert_eq!(account.balances()[&Currency::USD()], starting);
+    assert_eq!(account.balances()[&Currency::BTC()], cleared);
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_client_reset_blocks_reopening_with_cached_open_orders(
+    trader_id: TraderId,
+    currency_pair_btcusdt: CurrencyPair,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+    let instrument = InstrumentAny::CurrencyPair(currency_pair_btcusdt);
+    let venue = instrument.id().venue;
+    let account_id = AccountId::from(format!("{venue}-001").as_str());
+    let total = Money::from("100000 USDT");
+    let context = create_test_context_with(trader_id, account_id, venue, |config| {
+        config.account_type = AccountType::Cash;
+        config.base_currency = None;
+        config.starting_balances = vec![total];
+    });
+    setup_account_state_handler(context.cache.clone());
+
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .price(Price::from("10000.00"))
+        .quantity(Quantity::from("0.100000"))
+        .client_order_id("O-RESET-001".into())
+        .build();
+    {
+        let mut cache = context.cache.borrow_mut();
+        cache.add_instrument(instrument).unwrap();
+        cache
+            .add_order(order.clone(), None, Some(ClientId::new("SANDBOX")), false)
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::accepted(
+                &order,
+                account_id,
+                VenueOrderId::from("SANDBOX-0-1"),
+            ))
+            .unwrap();
+    }
+
+    let mut client = context.client;
+    client.start().unwrap();
+    client.connect().await.unwrap();
+    client.stop().unwrap();
+    client.reset();
+
+    let start_error = client.start().unwrap_err();
+    let connect_error = client.connect().await.unwrap_err();
+    let expected = format!(
+        "Cannot reset Sandbox account {account_id} with open cached orders. Reset the execution engine to clear them"
+    );
+    assert_eq!(start_error.to_string(), expected);
+    assert_eq!(connect_error.to_string(), expected);
+    assert!(!client.is_connected());
+    assert_eq!(cached_status(&context.cache, &order), OrderStatus::Accepted);
+
+    context.cache.borrow_mut().reset();
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    let cache = context.cache.borrow();
+    let account = cache.account(&account_id).unwrap();
+    let starting = AccountBalance::new(total, Money::zero(total.currency), total);
+    assert!(client.is_connected());
+    assert_eq!(account.last_event().unwrap().balances, vec![starting]);
+}
+
+#[rstest]
+#[case::cash_without_reconciliation(AccountType::Cash, false)]
+#[case::cash_with_reconciliation(AccountType::Cash, true)]
+#[case::betting_without_reconciliation(AccountType::Betting, false)]
+#[case::betting_with_reconciliation(AccountType::Betting, true)]
+#[tokio::test]
+async fn test_client_cancel_of_last_restored_order_releases_reservation(
+    trader_id: TraderId,
+    currency_pair_btcusdt: CurrencyPair,
+    betting: BettingInstrument,
+    #[case] account_type: AccountType,
+    #[case] startup_reconciliation: bool,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+
+    let (instrument, price, qty) = if account_type == AccountType::Betting {
+        (
+            InstrumentAny::Betting(betting),
+            Price::from("2.00"),
+            Quantity::from("1000.00"),
+        )
+    } else {
+        (
+            InstrumentAny::CurrencyPair(currency_pair_btcusdt),
+            Price::from("10000.00"),
+            Quantity::from("0.100000"),
+        )
+    };
+    let venue = instrument.id().venue;
+    let account_id = AccountId::from(format!("{venue}-001").as_str());
+    let client_id = ClientId::new("SANDBOX");
+    let currency = instrument.quote_currency();
+    let TestContext {
+        mut client,
+        cache,
+        test_clock,
+    } = create_test_context_with(trader_id, account_id, venue, |config| {
+        config.account_type = account_type;
+        config.base_currency = None;
+        config.starting_balances = vec![Money::new(100_000.0, currency)];
+    });
+    let clock: Rc<RefCell<dyn Clock>> = test_clock;
+
+    let total = Money::new(99_990.0, currency);
+    let reserved = Money::new(1_000.0, currency);
+    let restored = AccountState::new(
+        account_id,
+        account_type,
+        vec![AccountBalance::new(total, reserved, total - reserved)],
+        vec![],
+        false,
+        UUID4::new(),
+        0.into(),
+        0.into(),
+        None,
+    );
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .price(price)
+        .quantity(qty)
+        .client_order_id("O-RESTART-001".into())
+        .ts_init(UnixNanos::from(1))
+        .build();
+    {
+        let mut cache = cache.borrow_mut();
+        cache.add_instrument(instrument.clone()).unwrap();
+        cache
+            .add_account(AccountAny::try_from_state(restored).unwrap())
+            .unwrap();
+        cache
+            .add_order(order.clone(), None, Some(client_id), false)
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::submitted(&order, account_id))
+            .unwrap();
+        cache
+            .update_order(&TestOrderEventStubs::accepted(
+                &order,
+                account_id,
+                VenueOrderId::from("SANDBOX-0-1"),
+            ))
+            .unwrap();
+    }
+
+    let engine = Rc::new(RefCell::new(ExecutionEngine::new(
+        clock.clone(),
+        cache.clone(),
+        None,
+    )));
+    ExecutionEngine::register_msgbus_handlers(&engine);
+    let mut portfolio = Portfolio::new(clock.clone(), cache.clone(), None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    nautilus_common::live::runner::replace_exec_event_sender(tx);
+
+    client.start().unwrap();
+    client.connect().await.unwrap();
+
+    if startup_reconciliation {
+        portfolio.initialize_orders();
+    }
+
+    let zero = Money::zero(currency);
+    let locked = if startup_reconciliation {
+        reserved
+    } else {
+        zero
+    };
+    let expected = AccountBalance::new(total, locked, total - locked);
+    let previous_event_id = {
+        let cache = cache.borrow();
+        let account = cache.account(&account_id).unwrap();
+        assert_eq!(account.balances()[&currency], expected);
+        account.last_event().unwrap().event_id
+    };
+
+    query_sandbox_account(&client, trader_id, account_id);
+    let event = cache
+        .borrow()
+        .account(&account_id)
+        .unwrap()
+        .last_event()
+        .unwrap();
+    assert_ne!(event.event_id, previous_event_id);
+    assert_eq!(event.balances, vec![expected]);
+
+    engine
+        .borrow_mut()
+        .register_client(Box::new(client))
+        .unwrap();
+    msgbus::send_trading_command(
+        MessagingSwitchboard::exec_engine_execute(),
+        TradingCommand::CancelOrder(cancel_command(
+            client_id,
+            trader_id,
+            &order,
+            UnixNanos::from(2),
+        )),
+    );
+
+    while let Ok(event) = rx.try_recv() {
+        if let ExecutionEvent::Order(event) = event {
+            engine.borrow_mut().process(&event);
+        }
+    }
+
+    assert_eq!(cached_status(&cache, &order), OrderStatus::Canceled);
+    let balance = cache.borrow().account(&account_id).unwrap().balances()[&currency];
+    assert_eq!(balance, AccountBalance::new(total, zero, total));
+}
+
+fn query_sandbox_account(
+    client: &SandboxExecutionClient,
+    trader_id: TraderId,
+    account_id: AccountId,
+) {
+    let cmd = QueryAccount::new(
+        trader_id,
+        Some(ClientId::new("SANDBOX")),
+        account_id,
+        UUID4::new(),
+        UnixNanos::default(),
+        None,
+        None,
+    );
+    client.query_account(cmd).unwrap();
 }
 
 #[rstest]
@@ -4332,6 +4949,7 @@ fn test_instrument_close_sync_cleanup_handles_synchronous_position_closed_reentr
             use_market_order_acks: false,
             oto_full_trigger: false,
             price_protection_points: 0,
+            order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
         };
         let core = ExecutionClientCore::new(
             trader_id,
@@ -4931,6 +5549,111 @@ fn test_process_bar_disabled(test_context: TestContext, instrument: InstrumentAn
 }
 
 #[rstest]
+#[case::tick("TICK")]
+#[case::volume("VOLUME")]
+#[case::value("VALUE")]
+fn test_non_time_bars_preserve_time_bar_fills(
+    trader_id: TraderId,
+    account_id: AccountId,
+    instrument: InstrumentAny,
+    #[case] aggregation: &str,
+    #[values(false, true)] via_bus: bool,
+) {
+    *msgbus::get_message_bus().borrow_mut() = MessageBus::default();
+
+    let mut context =
+        create_test_context_with(trader_id, account_id, instrument.id().venue, |config| {
+            config.bar_execution = true;
+        });
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+    set_exec_event_sender(tx);
+    context
+        .cache
+        .borrow_mut()
+        .add_instrument(instrument.clone())
+        .unwrap();
+    context.client.start().unwrap();
+    let received = Rc::new(RefCell::new(Vec::new()));
+
+    let handler = {
+        let received = received.clone();
+        TypedHandler::from(move |bar: &Bar| received.borrow_mut().push(*bar))
+    };
+
+    if via_bus {
+        msgbus::subscribe_bars("data.bars.*".into(), handler.clone(), Some(0));
+    }
+
+    let order = resting_limit(&instrument, "NON-TIME-BAR", "1495.00", 1.into());
+    submit_to_client(&context, trader_id, &order);
+    let _ = drain_order_events(&mut rx);
+
+    let mut bar = Bar::new(
+        BarType::from(format!(
+            "{}-200-{aggregation}-LAST-EXTERNAL",
+            instrument.id()
+        )),
+        Price::from("1500.00"),
+        Price::from("1505.00"),
+        Price::from("1490.00"),
+        Price::from("1494.00"),
+        Quantity::from("100.000"),
+        2.into(),
+        2.into(),
+    );
+
+    if via_bus {
+        msgbus::publish_bar(format!("data.bars.{}", bar.bar_type).into(), &bar);
+    } else {
+        context.client.process_bar(&bar).unwrap();
+    }
+
+    assert_eq!(context.client.matching_engine_count(), 1);
+    assert!(drain_order_events(&mut rx).is_empty());
+
+    if via_bus {
+        assert_eq!(*received.borrow(), vec![bar]);
+    }
+
+    let non_time_bar = bar;
+    bar.bar_type = BarType::from(format!("{}-1-MINUTE-LAST-EXTERNAL", instrument.id()));
+    bar.ts_event = 3.into();
+    bar.ts_init = 3.into();
+    if via_bus {
+        msgbus::publish_bar(format!("data.bars.{}", bar.bar_type).into(), &bar);
+    } else {
+        context.client.process_bar(&bar).unwrap();
+    }
+
+    let fills: Vec<_> = drain_order_events(&mut rx)
+        .into_iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) => {
+                Some((fill.client_order_id, fill.last_px, fill.last_qty))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        fills,
+        vec![(
+            order.client_order_id(),
+            Price::from("1495.00"),
+            Quantity::from("1.000")
+        )]
+    );
+
+    if via_bus {
+        assert_eq!(*received.borrow(), vec![non_time_bar, bar]);
+        msgbus::unsubscribe_bars("data.bars.*".into(), &handler);
+    }
+
+    context.client.stop().unwrap();
+}
+
+#[rstest]
 fn test_process_bar_drops_precision_mismatch(
     trader_id: TraderId,
     account_id: AccountId,
@@ -5069,6 +5792,566 @@ async fn test_generate_mass_status_returns_empty_report(
     assert!(mass_status.order_reports().is_empty());
     assert!(mass_status.fill_reports().is_empty());
     assert!(mass_status.position_reports().is_empty());
+}
+
+#[rstest]
+#[case::client("client", true)]
+#[case::venue("venue", true)]
+#[case::both("both", true)]
+#[case::unknown("unknown", false)]
+#[case::mismatched_venue("mismatched_venue", false)]
+#[case::mismatched_client("mismatched_client", false)]
+#[case::mismatched_instrument("mismatched_instrument", false)]
+#[case::no_identity("none", false)]
+#[tokio::test]
+async fn test_generate_order_status_report(
+    instrument: InstrumentAny,
+    #[case] query: &str,
+    #[case] found: bool,
+) {
+    let (mut context, _rx, order) = order_report_context(&instrument);
+
+    let command = GenerateOrderStatusReportBuilder::default()
+        .ts_init(UnixNanos::from(19))
+        .client_order_id(match query {
+            "venue" | "none" => None,
+            "unknown" | "mismatched_client" => Some(ClientOrderId::from("UNKNOWN")),
+            _ => Some(order.client_order_id()),
+        })
+        .venue_order_id(match query {
+            "venue" | "both" | "mismatched_client" => order.venue_order_id(),
+            "mismatched_venue" => Some(VenueOrderId::from("UNKNOWN")),
+            _ => None,
+        })
+        .instrument_id((query == "mismatched_instrument").then(|| InstrumentId::from("OTHER.SIM")))
+        .build()
+        .unwrap();
+
+    let report = context
+        .client
+        .generate_order_status_report(&command)
+        .await
+        .unwrap();
+
+    if found {
+        let report = report.unwrap();
+        let expected = OrderStatusReport::new(
+            account_id(),
+            instrument.id(),
+            Some(order.client_order_id()),
+            order.venue_order_id().unwrap(),
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Accepted,
+            Quantity::from("1.000"),
+            Quantity::from("0.000"),
+            UnixNanos::from(11),
+            UnixNanos::from(11),
+            UnixNanos::from(23),
+            Some(report.report_id),
+        )
+        .with_price(Price::from("900.00"));
+        assert_eq!(report, expected);
+    } else {
+        assert_eq!(report, None);
+    }
+
+    context.client.stop().unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_generate_order_status_report_preserves_fill(instrument: InstrumentAny) {
+    let (mut context, mut rx, order) = order_report_context(&instrument);
+    context
+        .test_clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(31), true);
+    context
+        .client
+        .process_quote_tick(&create_quote_tick(instrument.id(), 899.0, 900.0))
+        .unwrap();
+    let _ = apply_order_events_from_channel(&context.cache, &mut rx);
+    context
+        .test_clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(43), true);
+    let command = GenerateOrderStatusReportBuilder::default()
+        .ts_init(UnixNanos::from(19))
+        .client_order_id(Some(order.client_order_id()))
+        .build()
+        .unwrap();
+    let report = context
+        .client
+        .generate_order_status_report(&command)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = OrderStatusReport::new(
+        account_id(),
+        instrument.id(),
+        Some(order.client_order_id()),
+        order.venue_order_id().unwrap(),
+        Some(OrderSide::Buy),
+        OrderType::Limit,
+        TimeInForce::Gtc,
+        OrderStatus::Filled,
+        Quantity::from("1.000"),
+        Quantity::from("1.000"),
+        UnixNanos::from(11),
+        UnixNanos::from(31),
+        UnixNanos::from(43),
+        Some(report.report_id),
+    )
+    .with_price(Price::from("900.00"))
+    .with_avg_px(Decimal::from(900));
+
+    assert_eq!(report, expected);
+    context.client.stop().unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_generate_order_status_report_preserves_metadata(instrument: InstrumentAny) {
+    let (mut context, _rx, _resting) = order_report_context(&instrument);
+    let mut order = OrderTestBuilder::new(OrderType::TrailingStopLimit)
+        .client_order_id(ClientOrderId::from("O-METADATA"))
+        .instrument_id(instrument.id())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("3.456"))
+        .price(Price::from("952.25"))
+        .trigger_price(Price::from("950.75"))
+        .activation_price(Price::from("925.50"))
+        .trigger_type(TriggerType::LastPrice)
+        .limit_offset(Decimal::from_str_exact("1.50").unwrap())
+        .trailing_offset(Decimal::from_str_exact("7.25").unwrap())
+        .trailing_offset_type(TrailingOffsetType::Price)
+        .time_in_force(TimeInForce::Gtd)
+        .expire_time(UnixNanos::from(400))
+        .post_only(true)
+        .reduce_only(false)
+        .display_qty(Quantity::from("0.123"))
+        .order_list_id(OrderListId::from("OL-METADATA"))
+        .parent_order_id(ClientOrderId::from("O-PARENT"))
+        .linked_order_ids(vec![
+            ClientOrderId::from("O-LINK-1"),
+            ClientOrderId::from("O-LINK-2"),
+        ])
+        .contingency_type(ContingencyType::Oto)
+        .build();
+    order.set_position_id(Some(PositionId::from("P-LOCAL-METADATA")));
+    let submitted = TestOrderEventStubs::submitted(&order, account_id());
+    let accepted =
+        TestOrderEventStubs::accepted(&order, account_id(), VenueOrderId::from("V-METADATA"));
+    let triggered = OrderTriggeredSpec::builder()
+        .trader_id(order.trader_id())
+        .strategy_id(order.strategy_id())
+        .instrument_id(order.instrument_id())
+        .client_order_id(order.client_order_id())
+        .account_id(account_id())
+        .venue_order_id(VenueOrderId::from("V-METADATA"))
+        .ts_event(UnixNanos::from(7))
+        .ts_init(UnixNanos::from(8))
+        .build();
+    let canceled = OrderCanceledSpec::builder()
+        .trader_id(order.trader_id())
+        .strategy_id(order.strategy_id())
+        .instrument_id(order.instrument_id())
+        .client_order_id(order.client_order_id())
+        .account_id(account_id())
+        .venue_order_id(VenueOrderId::from("V-METADATA"))
+        .ts_event(UnixNanos::from(17))
+        .ts_init(UnixNanos::from(18))
+        .reason(Ustr::from("USER_REQUEST"))
+        .build();
+    context
+        .cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+
+    for event in [
+        submitted,
+        accepted,
+        OrderEventAny::Triggered(triggered),
+        OrderEventAny::Canceled(canceled),
+    ] {
+        context.cache.borrow_mut().update_order(&event).unwrap();
+    }
+
+    let command = GenerateOrderStatusReportBuilder::default()
+        .ts_init(UnixNanos::from(19))
+        .client_order_id(Some(ClientOrderId::from("O-METADATA")))
+        .build()
+        .unwrap();
+    let report = context
+        .client
+        .generate_order_status_report(&command)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let expected = OrderStatusReport {
+        account_id: account_id(),
+        instrument_id: instrument.id(),
+        client_order_id: Some(ClientOrderId::from("O-METADATA")),
+        venue_order_id: VenueOrderId::from("V-METADATA"),
+        parent_venue_order_id: None,
+        order_side: Some(OrderSide::Buy),
+        order_type: OrderType::TrailingStopLimit,
+        time_in_force: TimeInForce::Gtd,
+        order_status: OrderStatus::Canceled,
+        quantity: Quantity::from("3.456"),
+        filled_qty: Quantity::from("0.000"),
+        report_id: report.report_id,
+        ts_accepted: UnixNanos::default(),
+        ts_last: UnixNanos::from(17),
+        ts_init: UnixNanos::from(23),
+        order_list_id: Some(OrderListId::from("OL-METADATA")),
+        venue_position_id: None,
+        linked_order_ids: Some(vec![
+            ClientOrderId::from("O-LINK-1"),
+            ClientOrderId::from("O-LINK-2"),
+        ]),
+        parent_order_id: Some(ClientOrderId::from("O-PARENT")),
+        contingency_type: Some(ContingencyType::Oto),
+        expire_time: Some(UnixNanos::from(400)),
+        price: Some(Price::from("952.25")),
+        activation_price: Some(Price::from("925.50")),
+        trigger_price: Some(Price::from("950.75")),
+        trigger_type: Some(TriggerType::LastPrice),
+        limit_offset: Some(Decimal::from_str_exact("1.50").unwrap()),
+        trailing_offset: Some(Decimal::from_str_exact("7.25").unwrap()),
+        trailing_offset_type: Some(TrailingOffsetType::Price),
+        avg_px: None,
+        display_qty: Some(Quantity::from("0.123")),
+        post_only: true,
+        reduce_only: false,
+        cancel_reason: Some("USER_REQUEST".to_string()),
+        ts_triggered: Some(UnixNanos::from(7)),
+    };
+
+    assert_eq!(report, expected);
+    context.client.stop().unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_generate_order_reports_excludes_unacknowledged_record(instrument: InstrumentAny) {
+    let (mut context, _rx, accepted) = order_report_context(&instrument);
+    let order = resting_limit(
+        &instrument,
+        "O-UNACKNOWLEDGED",
+        "800.00",
+        UnixNanos::from(2),
+    );
+    let submitted = TestOrderEventStubs::submitted(&order, account_id());
+    context
+        .cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+    context.cache.borrow_mut().update_order(&submitted).unwrap();
+    let command = GenerateOrderStatusReportBuilder::default()
+        .ts_init(UnixNanos::from(19))
+        .client_order_id(Some(ClientOrderId::from("O-UNACKNOWLEDGED")))
+        .build()
+        .unwrap();
+    let single = context
+        .client
+        .generate_order_status_report(&command)
+        .await
+        .unwrap();
+    let command = GenerateOrderStatusReportsBuilder::default()
+        .ts_init(UnixNanos::from(19))
+        .open_only(false)
+        .build()
+        .unwrap();
+    let bulk = context
+        .client
+        .generate_order_status_reports(&command)
+        .await
+        .unwrap();
+
+    assert_eq!(single, None);
+    assert_eq!(bulk.len(), 1);
+    assert_eq!(bulk[0].client_order_id, Some(accepted.client_order_id()));
+    context.client.stop().unwrap();
+}
+
+#[rstest]
+#[case::history(false, None, None, true)]
+#[case::open_only(true, None, None, false)]
+#[case::closed_at_bounds(false, Some(31), Some(31), true)]
+#[case::closed_before_start(false, Some(32), None, false)]
+#[case::closed_after_end(false, None, Some(30), false)]
+#[tokio::test]
+async fn test_generate_order_status_reports_filters(
+    instrument: InstrumentAny,
+    #[case] open_only: bool,
+    #[case] start: Option<u64>,
+    #[case] end: Option<u64>,
+    #[case] include_closed: bool,
+) {
+    let (mut context, mut rx, closed) = order_report_context(&instrument);
+    context
+        .test_clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(31), true);
+    context
+        .client
+        .cancel_order(cancel_command(
+            context.client.client_id(),
+            trader_id(),
+            &closed,
+            UnixNanos::from(31),
+        ))
+        .unwrap();
+    let _ = apply_order_events_from_channel(&context.cache, &mut rx);
+    let open = resting_limit(&instrument, "O-REPORT-2", "800.00", UnixNanos::from(2));
+    submit_to_client(&context, trader_id(), &open);
+    let _ = apply_order_events_from_channel(&context.cache, &mut rx);
+
+    let mut foreign_reports = Vec::new();
+
+    for (id, owner, instrument_id) in [
+        (
+            "FOREIGN-ACCOUNT",
+            AccountId::from("OTHER-001"),
+            instrument.id(),
+        ),
+        (
+            "FOREIGN-VENUE",
+            account_id(),
+            InstrumentId::from("OTHER.SIM"),
+        ),
+    ] {
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .client_order_id(ClientOrderId::from(id))
+            .instrument_id(instrument_id)
+            .quantity(Quantity::from("2.000"))
+            .price(Price::from("700.00"))
+            .build();
+        let submitted = TestOrderEventStubs::submitted(&order, owner);
+        context
+            .cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        let order = context.cache.borrow_mut().update_order(&submitted).unwrap();
+        let accepted = TestOrderEventStubs::accepted(&order, owner, VenueOrderId::from(id));
+        context.cache.borrow_mut().update_order(&accepted).unwrap();
+        let command = GenerateOrderStatusReportBuilder::default()
+            .ts_init(UnixNanos::from(31))
+            .client_order_id(Some(order.client_order_id()))
+            .build()
+            .unwrap();
+        foreign_reports.push(
+            context
+                .client
+                .generate_order_status_report(&command)
+                .await
+                .unwrap(),
+        );
+    }
+
+    let command = GenerateOrderStatusReportsBuilder::default()
+        .ts_init(UnixNanos::from(19))
+        .open_only(open_only)
+        .start(start.map(UnixNanos::from))
+        .end(end.map(UnixNanos::from))
+        .build()
+        .unwrap();
+    let mut reports = context
+        .client
+        .generate_order_status_reports(&command)
+        .await
+        .unwrap();
+    reports.sort_by_key(|report| report.client_order_id);
+    let actual: Vec<_> = reports
+        .iter()
+        .map(|report| (report.client_order_id.unwrap(), report.order_status))
+        .collect();
+    let mut expected = vec![(open.client_order_id(), OrderStatus::Accepted)];
+    if include_closed {
+        expected.insert(0, (closed.client_order_id(), OrderStatus::Canceled));
+    }
+
+    let instrument_command = GenerateOrderStatusReportsBuilder::default()
+        .ts_init(UnixNanos::from(19))
+        .open_only(false)
+        .instrument_id(Some(InstrumentId::from("MISSING.BINANCE")))
+        .build()
+        .unwrap();
+    let absent = context
+        .client
+        .generate_order_status_reports(&instrument_command)
+        .await
+        .unwrap();
+
+    assert_eq!(foreign_reports, [None, None]);
+    assert_eq!(actual, expected);
+    assert!(absent.is_empty());
+    context.client.stop().unwrap();
+}
+
+#[rstest]
+#[case::unbounded(None, 1)]
+#[case::zero_window(Some(0), 0)]
+#[tokio::test]
+async fn test_generate_mass_status_respects_lookback(
+    instrument: InstrumentAny,
+    #[case] lookback: Option<u64>,
+    #[case] expected_orders: usize,
+) {
+    let (mut context, mut rx, order) = order_report_context(&instrument);
+    context
+        .test_clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(31), true);
+    context
+        .client
+        .cancel_order(cancel_command(
+            context.client.client_id(),
+            trader_id(),
+            &order,
+            UnixNanos::from(31),
+        ))
+        .unwrap();
+    let _ = apply_order_events_from_channel(&context.cache, &mut rx);
+    context
+        .test_clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(43), true);
+    let mass = context
+        .client
+        .generate_mass_status(lookback)
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(mass.order_reports().len(), expected_orders);
+    assert_eq!(mass.ts_init, UnixNanos::from(43));
+    context.client.stop().unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_generate_mass_status_includes_order_reports(instrument: InstrumentAny) {
+    let (mut context, _rx, order) = order_report_context(&instrument);
+    let mass = context
+        .client
+        .generate_mass_status(None)
+        .await
+        .unwrap()
+        .unwrap();
+    let reports = mass.order_reports();
+
+    assert_eq!(mass.client_id, context.client.client_id());
+    assert_eq!(mass.account_id, account_id());
+    assert_eq!(mass.venue, instrument.id().venue);
+    assert_eq!(mass.ts_init, UnixNanos::from(23));
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[&order.venue_order_id().unwrap()].client_order_id,
+        Some(order.client_order_id())
+    );
+    assert_eq!(
+        reports[&order.venue_order_id().unwrap()].order_status,
+        OrderStatus::Accepted
+    );
+    assert!(mass.fill_reports().is_empty());
+    assert!(mass.position_reports().is_empty());
+    context.client.stop().unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_open_order_check_keeps_resting_sandbox_order(
+    instrument: InstrumentAny,
+    #[values(false, true)] cached_client: bool,
+    #[values(false, true)] open_only: bool,
+) {
+    let (mut context, _rx, order) = order_report_context(&instrument);
+    if cached_client {
+        context
+            .cache
+            .borrow_mut()
+            .claim_order_clients(&[(order.client_order_id(), context.client.client_id())])
+            .unwrap();
+    }
+
+    let config = ExecutionManagerConfig {
+        open_check_open_only: open_only,
+        open_check_threshold_ns: DurationNanos::ZERO,
+        open_check_missing_retries: 2,
+        single_order_query_delay_ms: 0,
+        ..Default::default()
+    };
+
+    let checks = config.open_check_missing_retries + 1;
+    let mut manager =
+        ExecutionManager::new(context.test_clock.clone(), context.cache.clone(), config).unwrap();
+    let mut events = Vec::new();
+
+    for _ in 0..checks {
+        let reported = manager.check_open_orders(&[&context.client]).await;
+        for event in &reported {
+            context.cache.borrow_mut().update_order(event).unwrap();
+        }
+
+        events.extend(reported);
+    }
+
+    let cache = context.cache.borrow();
+    let cached = cache.order(&order.client_order_id()).unwrap();
+    assert_eq!(cached.status(), OrderStatus::Accepted);
+    assert_eq!(cached.events(), order.events());
+    assert_eq!(manager.recon_check_retry_count(&order.client_order_id()), 0);
+    assert!(events.is_empty(), "Unexpected events: {events:?}");
+    drop(cached);
+    drop(cache);
+    context.client.stop().unwrap();
+}
+
+fn order_report_context(
+    instrument: &InstrumentAny,
+) -> (
+    TestContext,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    OrderAny,
+) {
+    let (context, mut rx) = setup_channel_context(
+        trader_id(),
+        account_id(),
+        instrument.id().venue,
+        instrument,
+        None,
+    );
+    context
+        .test_clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(11), true);
+    context
+        .client
+        .process_quote_tick(&create_quote_tick(instrument.id(), 1000.0, 1001.0))
+        .unwrap();
+    let order = resting_limit(instrument, "O-REPORT-1", "900.00", UnixNanos::from(1));
+    submit_to_client(&context, trader_id(), &order);
+    let _ = apply_order_events_from_channel(&context.cache, &mut rx);
+    let order = context
+        .cache
+        .borrow()
+        .order(&order.client_order_id())
+        .unwrap()
+        .clone();
+    context
+        .test_clock
+        .borrow_mut()
+        .advance_time(UnixNanos::from(23), true);
+    assert_eq!(order.status(), OrderStatus::Accepted);
+    (context, rx, order)
 }
 
 #[rstest]
@@ -5605,6 +6888,7 @@ fn test_submit_order_through_exec_engine_no_reentrant_panic(
         use_market_order_acks: false,
         oto_full_trigger: false,
         price_protection_points: 0,
+        order_priority_reset_policy: OrderPriorityResetPolicy::PriceChange,
     };
     let core = ExecutionClientCore::new(
         trader_id,
@@ -5651,6 +6935,7 @@ fn test_submit_order_through_exec_engine_no_reentrant_panic(
     let submit_time = test_clock.borrow().timestamp_ns();
     let due = UnixNanos::from(*submit_time + INSERT_LATENCY_NS);
     let first = submit_market("O-ENGINE-1");
+
     if deferred {
         // The first submit is due but unreleased when the second arrives under the engine's
         // borrow, so the second is issued against a due queue and joins it behind the first

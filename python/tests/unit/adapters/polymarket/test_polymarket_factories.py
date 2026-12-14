@@ -17,8 +17,10 @@ Test polymarket factories behavior.
 """
 
 import base64
+import io
 from decimal import Decimal
 from types import ModuleType
+from urllib.request import Request
 
 import pytest
 from unit.adapters.example_modules import capture_data_tester_main
@@ -33,6 +35,7 @@ from nautilus_trader.adapters.polymarket import PolymarketInstrumentProviderConf
 from nautilus_trader.adapters.polymarket import PolymarketPositionClient
 from nautilus_trader.adapters.polymarket import PolymarketSignatureType
 from nautilus_trader.common import Environment
+from nautilus_trader.core import NAUTILUS_USER_AGENT
 from nautilus_trader.live import LiveNode
 from nautilus_trader.live import LiveRiskEngineConfig
 from nautilus_trader.model import InstrumentId
@@ -222,6 +225,28 @@ def test_polymarket_updown_smoke_tester_defaults_to_dry_run(
     assert captured["run_called"] is True
 
 
+def test_polymarket_updown_smoke_tester_sends_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    Test the Gamma lookup sends the versioned User-Agent.
+    """
+
+    def fake_urlopen(request: Request, *, timeout: int) -> io.BytesIO:
+        assert request.full_url == "https://gamma.example/events?slug=btc-updown"
+        assert request.get_header("User-agent") == NAUTILUS_USER_AGENT
+        assert timeout == 5
+        return io.BytesIO(b'[{"slug": "btc-updown"}]')
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+    events = polymarket_updown_smoke_tester.request_gamma_events_by_slug(
+        "https://gamma.example",
+        "btc-updown",
+        5,
+    )
+
+    assert events == [{"slug": "btc-updown"}]
+
+
 def test_polymarket_updown_smoke_tester_builds_aligned_slugs() -> None:
     """
     Test polymarket updown smoke tester builds aligned slugs.
@@ -284,9 +309,11 @@ def test_execution_client_uses_environment_credentials(
     monkeypatch.setenv("POLYMARKET_PASSPHRASE", SMOKE_PASSPHRASE)
     monkeypatch.delenv("POLYMARKET_FUNDER", raising=False)
     trader_id = TraderId.from_str("ENV-001")
+
     config = PolymarketExecutionClientConfig(
         private_key=SMOKE_PRIVATE_KEY if explicit_private_key else None,
     )
+
     node = (
         LiveNode.builder("POLYMARKET-ENV-PYTEST", trader_id, Environment.LIVE)
         .add_exec_client(None, PolymarketExecutionClientFactory(), config)
@@ -325,12 +352,14 @@ def test_position_client_preserves_relayer_environment_fallback(
     Test omitted and blank position-client Relayer keys retain environment fallback.
     """
     monkeypatch.setenv("POLYMARKET_RELAYER_API_KEY", "test-relayer-key")
+
     client = PolymarketPositionClient(
         private_key=SMOKE_PRIVATE_KEY,
         funder=SMOKE_FUNDER,
         relayer_api_key=relayer_api_key,
         relayer_api_key_address=SMOKE_FUNDER,
     )
+
     assert type(client) is PolymarketPositionClient
 
 
@@ -346,5 +375,6 @@ async def test_v2_trading_approvals_reject_invalid_limits(limit: Decimal) -> Non
         relayer_api_key="test-relayer-key",
         relayer_api_key_address=SMOKE_FUNDER,
     )
+
     with pytest.raises(ValueError, match="pUSD amount must be"):
         await client.approve_v2_trading(limit)

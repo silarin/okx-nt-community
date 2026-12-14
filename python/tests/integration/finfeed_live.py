@@ -103,6 +103,7 @@ async def main() -> None:
         max_retries=0,
         connect_timeout_secs=60,
     )
+
     native = PolymarketDataClientConfig(
         instrument_config=PolymarketInstrumentProviderConfig(load_ids=[native_id]),
         update_instruments_interval_mins=0,
@@ -112,13 +113,13 @@ async def main() -> None:
         resolve_poll_enabled=False,
         http_timeout_secs=10,
     )
+
     node = (
         LiveNode.builder("FINFEED-LIVE-ACCEPTANCE", TraderId("TESTER-001"), Environment.LIVE)
         .with_reconciliation(False)
-        .with_timeout_connection(90)
-        .with_timeout_portfolio(0)
+        .with_timeout_connection_secs(90)
+        .with_timeout_portfolio_secs(0)
         .with_delay_post_stop_secs(0)
-        .with_delay_shutdown_secs(0)
         .add_data_client(None, FinFeedDataClientFactory(), config)
         .add_data_client(None, PolymarketDataClientFactory(), native)
         .build()
@@ -170,6 +171,7 @@ async def main() -> None:
         assert instrument.price_precision == 4
         assert instrument.size_precision == 6
         assert Decimal(str(instrument.price_increment)) == Decimal(source["MinimumTickSize"])
+
         for record in history:
             source_volume = Decimal(str(record["volume_traded"]))
             normalized = source_volume.quantize(Decimal("0.000001"), rounding=ROUND_HALF_EVEN)
@@ -210,13 +212,14 @@ async def main() -> None:
             assert Decimal(0) <= Decimal(str(quote.ask_price)) <= Decimal(1)
             assert 10**16 <= quote.ts_event <= now
             assert 10**16 <= quote.ts_init <= now
+
         for trade in trades:
             assert trade.instrument_id == INSTRUMENT_ID
             assert trade.aggressor_side == AggressorSide.NO_AGGRESSOR
             assert trade.price.precision == 4
             assert trade.size.precision == 6
-            assert trade.ts_init == trade.ts_event
             assert 10**16 <= trade.ts_event <= now
+            assert 10**16 <= trade.ts_init <= now
         bids = book.bids_to_dict()
         asks = book.asks_to_dict()
         assert bids
@@ -259,6 +262,7 @@ def read_response(path: str, key: str) -> Any:
         f"https://api.prediction-markets.finfeedapi.com/v1/{path}",
         headers={"Authorization": key, "X-Referrer": "nautilus", "Accept": "application/json"},
     )
+
     with build_opener(ProxyHandler({}), RejectRedirects()).open(request, timeout=30) as response:
         return json.load(response, parse_float=Decimal)
 

@@ -43,6 +43,7 @@ impl PolymarketExecutionClient {
             .cache()
             .order(&cmd.client_order_id)
             .map(|o| o.clone());
+
         let order_ref = match &order {
             Some(o) => o,
             None => {
@@ -63,7 +64,6 @@ impl PolymarketExecutionClient {
         }
 
         let state = self.ws_dispatch_state.lock();
-
         if state.is_modifying(&cmd.client_order_id) {
             log::debug!(
                 "Cancel for {} deferred until its modification finishes",
@@ -105,6 +105,7 @@ impl PolymarketExecutionClient {
                         } else {
                             order_contexts.venue_order_id(&client_order_id)
                         };
+
                         (is_modifying, venue_order_id)
                     };
 
@@ -123,7 +124,6 @@ impl PolymarketExecutionClient {
                         execute_deferred_cancel(
                             &submitter,
                             &order,
-                            venue_order_id.as_str(),
                             venue_order_id,
                             &emitter,
                             &pending_cancels,
@@ -191,7 +191,6 @@ impl PolymarketExecutionClient {
                 Ok(response) => {
                     process_cancel_result(
                         &response,
-                        &order_id_str,
                         &order_clone,
                         venue_order_id,
                         Some(&order_contexts),
@@ -229,9 +228,11 @@ impl PolymarketExecutionClient {
                             );
                         }
                     }
+
                     return Err(anyhow::Error::new(e).context("cancel order failed"));
                 }
             }
+
             Ok(())
         });
     }
@@ -252,6 +253,7 @@ impl PolymarketExecutionClient {
                     cmd.instrument_id
                 )
             })?;
+
             Some(instrument.raw_symbol().to_string())
         };
 
@@ -351,6 +353,7 @@ impl PolymarketExecutionClient {
                 Ok(response) => {
                     for (venue_order_id, order) in &orders {
                         let venue_order_id_str = venue_order_id.to_string();
+
                         if cancel_by_id
                             || response.not_canceled.contains_key(&venue_order_id_str)
                             || response
@@ -360,7 +363,6 @@ impl PolymarketExecutionClient {
                         {
                             process_cancel_result(
                                 &response,
-                                &venue_order_id_str,
                                 order,
                                 *venue_order_id,
                                 Some(&order_contexts),
@@ -398,6 +400,7 @@ impl PolymarketExecutionClient {
                 }
             }
         });
+
         anyhow::ensure!(spawned, "Polymarket execution client is shutting down");
 
         Ok(())
@@ -425,6 +428,7 @@ impl PolymarketExecutionClient {
             .iter()
             .map(|(_, order)| (order.client_order_id(), order.instrument_id()))
             .collect::<Vec<_>>();
+
         let Some(cancel_guard) =
             CancelCommandGuard::orders(self.ws_dispatch_state.clone(), &pending)
         else {
@@ -438,6 +442,7 @@ impl PolymarketExecutionClient {
                     Some(*command_id),
                 );
             }
+
             return;
         };
 
@@ -481,7 +486,6 @@ impl PolymarketExecutionClient {
                         let vid = VenueOrderId::from(venue_id_str.as_str());
                         process_cancel_result(
                             &response,
-                            venue_id_str,
                             order,
                             vid,
                             Some(&order_contexts),
@@ -583,7 +587,6 @@ impl Drop for CancelCommandGuard {
     fn drop(&mut self) {
         let mut state = self.state.lock();
         state.finish_cancels(&self.client_order_ids);
-
         if let Some(instrument_id) = self.market {
             state.finish_market_cancel(instrument_id);
         }
@@ -599,12 +602,9 @@ fn process_cancel_chunk_failure(
     causation_ids: &[UUID4],
 ) {
     for (index, (venue_order_id, order)) in orders.iter().enumerate() {
-        let order_id = venue_order_id.as_str();
-
         if index < failure.failed_range.start {
             process_cancel_result(
                 &failure.response,
-                order_id,
                 order,
                 *venue_order_id,
                 Some(order_contexts),
@@ -688,13 +688,8 @@ fn apply_cancel_http_failure(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Failure emission retains order identity and command correlation"
-)]
 pub(super) fn process_cancel_result(
     response: &CancelResponse,
-    venue_order_id_str: &str,
     order: &OrderAny,
     venue_order_id: VenueOrderId,
     order_contexts: Option<&OrderContextRegistry>,
@@ -702,6 +697,8 @@ pub(super) fn process_cancel_result(
     clock: &'static AtomicTime,
     causation_id: Option<UUID4>,
 ) {
+    let venue_order_id_str = venue_order_id.as_str();
+
     if response
         .canceled
         .iter()
@@ -717,7 +714,6 @@ pub(super) fn process_cancel_result(
 
     if let Some(reason_opt) = response.not_canceled.get(venue_order_id_str) {
         let reason = sanitize_error_text(reason_opt.as_deref().unwrap_or("unknown reason"));
-
         if reason.contains(CANCEL_ALREADY_DONE) {
             log::debug!(
                 "Cancel rejected for {}: {reason} - awaiting WS for terminal state",
@@ -747,33 +743,23 @@ pub(super) fn process_cancel_result(
 pub(super) async fn execute_deferred_cancel(
     submitter: &super::submitter::OrderSubmitter,
     order: &OrderAny,
-    order_id_str: &str,
     venue_order_id: VenueOrderId,
     emitter: &ExecutionEventEmitter,
     pending_cancels: &PendingCancelTracker,
     clock: &'static AtomicTime,
 ) {
+    let order_id_str = venue_order_id.as_str();
     let result = submitter.cancel_order(order_id_str).await;
     let causation_ids = pending_cancels.take(&order.client_order_id());
 
     match result {
         Ok(response) => {
             if response.canceled.iter().any(|id| id == order_id_str) {
-                process_cancel_result(
-                    &response,
-                    order_id_str,
-                    order,
-                    venue_order_id,
-                    None,
-                    emitter,
-                    clock,
-                    None,
-                );
+                process_cancel_result(&response, order, venue_order_id, None, emitter, clock, None);
             } else {
                 for causation_id in causation_ids {
                     process_cancel_result(
                         &response,
-                        order_id_str,
                         order,
                         venue_order_id,
                         None,
@@ -963,6 +949,7 @@ mod tests {
             AccountType::Cash,
             Some(Currency::pUSD()),
         );
+
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
         emitter.set_sender(sender);
         (emitter, receiver)
@@ -992,7 +979,6 @@ mod tests {
     ) {
         let (order, venue_order_id) = open_limit();
         let registry = OrderContextRegistry::default();
-
         if tracked {
             registry.register_context(venue_order_id, OrderContext::from(&order));
         }
@@ -1013,7 +999,6 @@ mod tests {
 
         process_cancel_result(
             &response,
-            venue_order_id.as_str(),
             &order,
             venue_order_id,
             Some(&registry),
@@ -1048,7 +1033,6 @@ mod tests {
 
         process_cancel_result(
             &CancelResponse::default(),
-            venue_order_id.as_str(),
             &order,
             venue_order_id,
             Some(&OrderContextRegistry::default()),

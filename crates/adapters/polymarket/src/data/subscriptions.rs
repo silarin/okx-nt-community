@@ -33,7 +33,7 @@ use nautilus_model::{
 use parking_lot::{Mutex, MutexGuard};
 use ustr::Ustr;
 
-use super::instruments::TokenMeta;
+use super::instruments::{InstrumentUpdateState, TokenMeta};
 use crate::{
     book::{integrity::BookIntegrity, recovery::spawn_recovery_monitor, sync::BookSyncTracker},
     common::{consts::MARKET_VERSION_KEY, parse::validate_data_market_version},
@@ -47,6 +47,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub(crate) struct DataSubscriptions {
     pub(super) instruments: Arc<AtomicMap<InstrumentId, InstrumentAny>>,
+    pub(super) instrument_update_state: Arc<Mutex<InstrumentUpdateState>>,
     pub(super) watchlist: Arc<ResolveWatchlist>,
     pub(super) deferred_resolutions: Arc<AtomicMap<InstrumentId, StrictResolvedMarket>>,
     pub(super) owner_lock: Arc<Mutex<()>>,
@@ -79,6 +80,7 @@ impl DataSubscriptions {
     ) -> Self {
         Self {
             instruments,
+            instrument_update_state: Arc::default(),
             watchlist,
             deferred_resolutions,
             owner_lock,
@@ -98,6 +100,38 @@ impl DataSubscriptions {
             ws_sub_mutex: Arc::new(tokio::sync::Mutex::new(())),
             pending_auto_loads: Arc::new(Mutex::new(AHashSet::new())),
             closed_condition_ids: Arc::new(Mutex::new(AHashSet::new())),
+        }
+    }
+
+    pub(super) fn reset_tick_book(
+        &self,
+        id: InstrumentId,
+        token: &str,
+        expected: BookIntegrity,
+        timeout: Duration,
+        tasks: &TaskSpawner,
+        mut integrity: MutexGuard<'_, AHashMap<InstrumentId, BookIntegrity>>,
+    ) {
+        self.order_books.remove(&id);
+        integrity.insert(id, expected);
+
+        let outcome = self.book_sync.request_recovery_if_subscribed(
+            &self.active_delta_subs,
+            id,
+            Instant::now(),
+        );
+
+        if outcome == crate::book::BookSequenceOutcome::Recover {
+            log::debug!("Resyncing book for {id} after tick size change");
+            crate::book::recovery::start_recovery(
+                id,
+                Some(token.to_owned()),
+                &self.active_delta_subs,
+                &self.book_sync,
+                &self.ws_client,
+                timeout,
+                tasks,
+            );
         }
     }
 
@@ -169,7 +203,13 @@ impl DataSubscriptions {
 
         if kind == SubscriptionKind::Deltas {
             self.book_sync.remove(instrument_id);
-            self.book_integrity.lock().remove(&instrument_id);
+            let mut integrity = self.book_integrity.lock();
+            if let Some(pending) = integrity
+                .remove(&instrument_id)
+                .and_then(|state| state.retain_tick_check())
+            {
+                integrity.insert(instrument_id, pending);
+            }
         }
 
         self.drop_pending_if_unwanted(instrument_id);
@@ -184,6 +224,11 @@ impl DataSubscriptions {
         self.intents()
             .iter()
             .any(|set| set.contains(&instrument_id))
+    }
+
+    pub(super) fn has_resolution_intent(&self, instrument_id: InstrumentId) -> bool {
+        self.active_instrument_status_subs.contains(&instrument_id)
+            || self.active_instrument_close_subs.contains(&instrument_id)
     }
 
     pub(crate) fn status_subscriptions(&self) -> &Arc<DashSet<InstrumentId>> {
@@ -289,10 +334,8 @@ impl DataSubscriptions {
 
         // Only the enabled venue feed can carry resolution events, and a paused
         // watch retains manual recovery ownership rather than a wire subscription.
-        let wants_resolution = self.subscribe_new_markets
-            && (self.active_instrument_status_subs.contains(&instrument_id)
-                || self.active_instrument_close_subs.contains(&instrument_id))
-            && {
+        let wants_resolution =
+            self.subscribe_new_markets && self.has_resolution_intent(instrument_id) && {
                 let watchlist = self.watchlist.read();
 
                 let has_active_data_owner = |entry: &ResolveWatchEntry| {
@@ -316,10 +359,11 @@ impl DataSubscriptions {
                     || self.active_delta_subs.contains(&instrument_id)
                     || self.active_trade_subs.contains(&instrument_id)));
         let is_open = self.ws_open_tokens.contains(&token_id);
+        // Box wire operations after locking so queued reconciliation futures stay small.
         if wants_subscribe && !is_open {
             self.ws_open_tokens.insert(token_id);
 
-            if let Err(e) = self.ws_client.subscribe_market(vec![token_id_str]).await {
+            if let Err(e) = Box::pin(self.ws_client.subscribe_market(vec![token_id_str])).await {
                 log::error!("Failed to subscribe to market data: {e:?}");
                 // Roll back tracked WS state so a retry can take effect.
                 self.ws_open_tokens.remove(&token_id);
@@ -327,7 +371,7 @@ impl DataSubscriptions {
         } else if !wants_subscribe && is_open {
             self.ws_open_tokens.remove(&token_id);
 
-            if let Err(e) = self.ws_client.unsubscribe_market(vec![token_id_str]).await {
+            if let Err(e) = Box::pin(self.ws_client.unsubscribe_market(vec![token_id_str])).await {
                 log::error!("Failed to unsubscribe from market data: {e:?}");
             }
         }
@@ -411,8 +455,7 @@ impl DataSubscriptions {
             });
 
         subscriptions.remove(&instrument_id);
-        let has_data_subscription = self.active_instrument_status_subs.contains(&instrument_id)
-            || self.active_instrument_close_subs.contains(&instrument_id);
+        let has_data_subscription = self.has_resolution_intent(instrument_id);
         if !has_data_subscription {
             self.deferred_resolutions.remove(&instrument_id);
         }
@@ -436,7 +479,6 @@ impl DataSubscriptions {
         };
 
         let closed = self.closed_condition_ids.lock();
-
         if closed.contains(&condition_id) {
             log::debug!(
                 "Ignoring live subscription for terminally closed Polymarket condition {condition_id}"
@@ -510,6 +552,7 @@ mod tests {
         tokio::sync::mpsc::UnboundedReceiver<HandlerCommand>,
     ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<HandlerCommand>();
+
         (
             PolymarketMarketPoolHandle::test_single_shard(tx, assigned),
             rx,
@@ -554,8 +597,10 @@ mod tests {
                     },
                 )]),
                 paused: false,
+                clob_retry: None,
             },
         );
+
         watchlist
     }
 
@@ -574,6 +619,7 @@ mod tests {
             .reconcile(inst, inst.symbol.as_str().to_string())
             .await;
 
+        assert!(std::mem::size_of_val(&subscriptions.reconcile(inst, String::new())) < 2048);
         assert!(subscriptions.ws_open_tokens.contains(&token_ustr()));
 
         match rx.try_recv().expect("expected SubscribeMarket command") {
@@ -582,6 +628,7 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
         assert!(rx.try_recv().is_err());
     }
 
@@ -722,8 +769,10 @@ mod tests {
                         },
                     )]),
                     paused: false,
+                    clob_retry: None,
                 },
             );
+
             targets.push((instrument_id, token_id));
         }
 
@@ -737,6 +786,7 @@ mod tests {
                 .map(|(_, token_id)| Ustr::from(token_id.as_str()))
                 .collect(),
         );
+
         let started = std::time::Instant::now();
 
         for (instrument_id, token_id) in &targets {

@@ -44,11 +44,11 @@ use nautilus_model::{
         },
     },
     enums::{
-        AccountType, AggregationSource, AggressorSide, AssetClass, LiquiditySide,
+        AccountType, AggregationSource, AggressorSide, AssetClass, ExerciseStyle, LiquiditySide,
         MarketStatusAction, OptionKind, OrderSide, OrderStatus, OrderType, PositionSide,
-        TimeInForce,
+        SettlementType, TimeInForce,
     },
-    events::AccountState,
+    events::{AccountState, account::state::BALANCES_SNAPSHOT_COMPLETE_INFO_KEY},
     identifiers::{
         AccountId, ClientOrderId, InstrumentId, PositionId, Symbol, TradeId, VenueOrderId,
     },
@@ -60,7 +60,10 @@ use nautilus_model::{
     types::{AccountBalance, Currency, MarginBalance, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
-use serde::{Deserialize, Deserializer, de::DeserializeOwned};
+use serde::{
+    Deserialize, Deserializer,
+    de::{DeserializeOwned, IntoDeserializer},
+};
 use ustr::Ustr;
 
 use super::enums::OKXContractType;
@@ -75,12 +78,15 @@ use crate::{
         models::OKXInstrument,
     },
     http::models::{
-        OKXAccount, OKXBalanceDetail, OKXCandlestick, OKXFundingRateHistory, OKXIndexTicker,
-        OKXMarkPrice, OKXOrderHistory, OKXPosition, OKXSpread, OKXSpreadOrder, OKXSpreadTrade,
-        OKXTrade, OKXTransactionDetail,
+        OKXAccount, OKXCandlestick, OKXFundingRateHistory, OKXIndexTicker, OKXMarkPrice,
+        OKXOrderHistory, OKXPosition, OKXSpread, OKXSpreadOrder, OKXSpreadTrade, OKXTrade,
+        OKXTransactionDetail,
     },
     websocket::{enums::OKXWsChannel, messages::OKXFundingRateMsg},
 };
+
+pub(crate) const INST_ID_CODE_INFO_KEY: &str = "inst_id_code";
+pub(crate) const TRADE_QUOTE_CCY_LIST_INFO_KEY: &str = "okx_trade_quote_ccy_list";
 
 pub(crate) fn prefer_rpi_response_fields(value: &mut serde_json::Value) {
     match value {
@@ -180,6 +186,18 @@ where
     } else {
         s.parse().map(Some).map_err(serde::de::Error::custom)
     }
+}
+
+pub(crate) fn deserialize_optional_order_enum<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    deserialize_empty_string_as_none(deserializer)?
+        .map(|value| T::deserialize(value.into_deserializer()))
+        .transpose()
 }
 
 /// Deserializes an OKX VIP level string into [`OKXVipLevel`].
@@ -491,8 +509,12 @@ pub(crate) struct CumulativeFeeFields<'a> {
 pub(crate) fn parse_order_trade_id(value: &str) -> Option<TradeId> {
     match value.trim() {
         "" | "0" => None,
-        _ => Some(TradeId::from(value)),
+        _ => TradeId::new_checked(value).ok(),
     }
+}
+
+pub(crate) fn invalid_order_trade_id(value: &str) -> bool {
+    !value.is_empty() && value.trim() != "0" && TradeId::new_checked(value).is_err()
 }
 
 pub(crate) fn is_order_trade_id_placeholder(value: &str, category: OKXOrderCategory) -> bool {
@@ -512,7 +534,7 @@ pub(crate) fn parse_order_fee_evidence(
     origin: OrderFeeOrigin,
     ts_init: UnixNanos,
 ) -> Option<OrderFeeEvidence> {
-    let mut unrepresentable_values = false;
+    let mut unrepresentable_values = invalid_order_trade_id(fields.trade_id);
     let quantity = parse_incomplete_decimal(fields.quantity, &mut unrepresentable_values);
     let fee = fields
         .fee
@@ -646,7 +668,7 @@ pub(crate) fn parse_incomplete_order_fill(
     instrument_id: InstrumentId,
     ts_init: UnixNanos,
 ) -> IncompleteFillReport {
-    let mut unrepresentable_values = false;
+    let mut unrepresentable_values = invalid_order_trade_id(order.trade_id.as_str());
     let last_qty = parse_incomplete_decimal(&order.fill_sz, &mut unrepresentable_values);
     let last_px = parse_incomplete_decimal(&order.fill_px, &mut unrepresentable_values);
     IncompleteFillReport {
@@ -1262,81 +1284,67 @@ pub fn parse_order_status_report(
     Ok(report)
 }
 
-/// Parses spot margin position from OKX balance detail.
+/// Parses the net balance of `ccy` into a spot position side and quantity.
 ///
-/// Spot margin positions appear in `/api/v5/account/balance` as balance sheet items
-/// rather than in `/api/v5/account/positions`. This function converts balance details
-/// with non-zero liability (`liab`) or spot in use amount (`spotInUseAmt`) into position reports.
-///
-/// # Position Determination
-///
-/// - `liab` > 0 and `spotInUseAmt` < 0 → Short position (borrowed and sold)
-/// - `liab` > 0 and `spotInUseAmt` > 0 → Long position (borrowed to buy)
-/// - `liab` == 0 → No margin position (regular spot balance)
+/// Uses signed wallet `cashBal`, including borrowing reflected in that balance. `liab` reports
+/// the loan separately and is not deducted again. Separate margin positions are not included.
+/// Sums balance rows before rounding the absolute balance down to `size_precision`.
+/// Positive balances report `LONG`, negative balances report `SHORT`, and quantities that round
+/// to zero report `FLAT`. A missing balance row has a zero quantity.
 ///
 /// # Errors
 ///
-/// Returns an error if numeric fields cannot be parsed.
-pub fn parse_spot_margin_position_from_balance(
-    balance: &OKXBalanceDetail,
-    account_id: AccountId,
-    instrument_id: InstrumentId,
+/// Returns an error if `cashBal` or `liab` cannot be parsed exactly, balance arithmetic
+/// overflows or loses precision, or the quantity cannot be represented.
+pub fn parse_spot_position_quantity(
+    accounts: &[OKXAccount],
+    ccy: Ustr,
     size_precision: u8,
-    ts_init: UnixNanos,
-) -> anyhow::Result<Option<PositionStatusReport>> {
-    // OKX returns empty strings for zero values, normalize to "0" before parsing
-    let liab_str = if balance.liab.trim().is_empty() {
-        "0"
-    } else {
-        balance.liab.trim()
-    };
-    let spot_in_use_str = if balance.spot_in_use_amt.trim().is_empty() {
-        "0"
-    } else {
-        balance.spot_in_use_amt.trim()
-    };
+) -> anyhow::Result<(PositionSide, Quantity)> {
+    let mut net_balance = Decimal::ZERO;
 
-    let liab_dec = Decimal::from_str(liab_str)
-        .map_err(|e| anyhow::anyhow!("Failed to parse liab '{liab_str}': {e}"))?;
-    let spot_in_use_dec = Decimal::from_str(spot_in_use_str)
-        .map_err(|e| anyhow::anyhow!("Failed to parse spotInUseAmt '{spot_in_use_str}': {e}"))?;
+    for detail in accounts.iter().flat_map(|account| &account.details) {
+        if detail.ccy != ccy {
+            continue;
+        }
 
-    // Skip if no margin position (no liability and no spot in use)
-    if liab_dec.is_zero() && spot_in_use_dec.is_zero() {
-        return Ok(None);
+        let liab = detail.liab.trim();
+        if !liab.is_empty() {
+            Decimal::from_str_exact(liab)
+                .with_context(|| format!("invalid liab '{liab}' for {ccy}"))?;
+        }
+
+        let cash_bal = Decimal::from_str_exact(detail.cash_bal.trim())
+            .with_context(|| format!("invalid cashBal '{}' for {ccy}", detail.cash_bal))?;
+        let sum = net_balance
+            .checked_add(cash_bal)
+            .with_context(|| format!("net balance overflowed for {ccy}"))?;
+
+        // Decimal addition can round; subtraction must recover both operands
+        anyhow::ensure!(
+            sum.checked_sub(net_balance) == Some(cash_bal)
+                && sum.checked_sub(cash_bal) == Some(net_balance),
+            "net balance lost precision for {ccy}"
+        );
+        net_balance = sum;
     }
 
-    // Check if spotInUseAmt is zero first
-    if spot_in_use_dec.is_zero() {
-        // No position if spotInUseAmt is zero (regardless of liability)
-        return Ok(None);
-    }
+    let quantity = Quantity::from_decimal_dp(
+        net_balance
+            .abs()
+            .trunc_with_scale(u32::from(size_precision)),
+        size_precision,
+    )?;
 
-    // Position side based on spotInUseAmt sign
-    let (position_side, quantity_dec) = if spot_in_use_dec.is_sign_negative() {
-        // Negative spotInUseAmt = sold (short position)
-        (PositionSide::Short, spot_in_use_dec.abs())
+    let position_side = if quantity.is_zero() {
+        PositionSide::Flat
+    } else if net_balance.is_sign_negative() {
+        PositionSide::Short
     } else {
-        // Positive spotInUseAmt = bought (long position)
-        (PositionSide::Long, spot_in_use_dec)
+        PositionSide::Long
     };
 
-    let quantity = Quantity::from_decimal_dp(quantity_dec, size_precision)
-        .map_err(|e| anyhow::anyhow!("Failed to create quantity from {quantity_dec}: {e}"))?;
-
-    let ts_last = parse_millisecond_timestamp(balance.u_time);
-
-    Ok(Some(PositionStatusReport::new(
-        account_id,
-        instrument_id,
-        position_side,
-        quantity,
-        ts_last,
-        ts_init,
-        None, // report_id
-        None, // venue_position_id is None for net mode margin positions
-        None, // avg_px_open not available from balance
-    )))
+    Ok((position_side, quantity))
 }
 
 /// Parses an OKX position into a Nautilus [`PositionStatusReport`].
@@ -1481,9 +1489,7 @@ pub fn parse_fill_report(
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
     anyhow::ensure!(
-        !detail.ord_id.as_str().trim().is_empty()
-            && !detail.trade_id.as_str().trim().is_empty()
-            && !detail.fee_ccy.trim().is_empty(),
+        !detail.ord_id.as_str().trim().is_empty() && !detail.fee_ccy.trim().is_empty(),
         "Fill lacks authoritative order identity, trade identity or fee currency"
     );
     let fill_time = detail
@@ -1493,10 +1499,11 @@ pub fn parse_fill_report(
     let client_order_id = if detail.cl_ord_id.is_empty() {
         None
     } else {
-        Some(ClientOrderId::new(detail.cl_ord_id))
+        Some(ClientOrderId::new_checked(detail.cl_ord_id)?)
     };
-    let venue_order_id = VenueOrderId::new(detail.ord_id);
-    let trade_id = TradeId::new(detail.trade_id);
+    let venue_order_id = VenueOrderId::new_checked(detail.ord_id)?;
+    let trade_id = parse_order_trade_id(detail.trade_id.as_str())
+        .context("Fill lacks authoritative trade identity")?;
     let order_side = OrderSide::from(detail.side);
     let last_px = parse_price(&detail.fill_px, price_precision)?;
     let last_qty = parse_quantity(&detail.fill_sz, size_precision)?;
@@ -1587,12 +1594,12 @@ pub fn parse_spread_order_status_report(
     let client_order_id = if order.cl_ord_id.is_empty() {
         None
     } else {
-        Some(ClientOrderId::new(order.cl_ord_id))
+        Some(ClientOrderId::new_checked(order.cl_ord_id)?)
     };
     let venue_order_id = if order.ord_id.is_empty() {
-        VenueOrderId::new(order.cl_ord_id)
+        VenueOrderId::new_checked(order.cl_ord_id)?
     } else {
-        VenueOrderId::new(order.ord_id)
+        VenueOrderId::new_checked(order.ord_id)?
     };
     let ts_accepted = order.c_time.map_or(ts_init, parse_millisecond_timestamp);
     let ts_last = order
@@ -1653,13 +1660,24 @@ pub fn parse_spread_fill_report(
     let client_order_id = if detail.cl_ord_id.is_empty() {
         None
     } else {
-        Some(ClientOrderId::new(detail.cl_ord_id))
+        Some(ClientOrderId::new_checked(detail.cl_ord_id)?)
     };
-    let venue_order_id = VenueOrderId::new(detail.ord_id);
-    let trade_id = TradeId::new(detail.trade_id);
+    let venue_order_id = VenueOrderId::new_checked(detail.ord_id)?;
+    let trade_id = parse_order_trade_id(detail.trade_id.as_str())
+        .context("Spread fill lacks authoritative trade identity")?;
     let order_side = OrderSide::from(detail.side);
     let last_px = parse_price(&detail.fill_px, price_precision)?;
     let last_qty = parse_quantity(&detail.fill_sz, size_precision)?;
+    anyhow::ensure!(
+        !detail.fee_ccy.trim().is_empty() && detail.ts > 0,
+        "Spread fill lacks fee currency or execution time"
+    );
+    anyhow::ensure!(
+        last_qty.is_positive()
+            && last_qty.as_decimal() == Decimal::from_str_exact(&detail.fill_sz)?
+            && last_px.as_decimal() == Decimal::from_str_exact(&detail.fill_px)?,
+        "Spread execution quantity or price cannot be represented exactly"
+    );
     let fee_dec = required_fee_amount(detail.fee.as_deref()).with_context(|| {
         format!("missing or invalid fee for spread fill report instrument_id={instrument_id}")
     })?;
@@ -1707,12 +1725,23 @@ where
     F: Fn(&T) -> anyhow::Result<R>,
     W: Fn(R) -> Data,
 {
-    let messages: Vec<T> =
-        serde_json::from_value(data).map_err(|e| anyhow::anyhow!("Expected array payload: {e}"))?;
+    let messages = decode_messages(data)?;
+    parse_decoded_messages(&messages, parser, wrapper)
+}
 
+pub(crate) fn decode_messages<T: DeserializeOwned>(
+    data: serde_json::Value,
+) -> anyhow::Result<Vec<T>> {
+    serde_json::from_value(data).map_err(|e| anyhow::anyhow!("Expected array payload: {e}"))
+}
+
+pub(crate) fn parse_decoded_messages<T, R>(
+    messages: &[T],
+    parser: impl Fn(&T) -> anyhow::Result<R>,
+    wrapper: impl Fn(R) -> Data,
+) -> anyhow::Result<Vec<Data>> {
     let mut results = Vec::with_capacity(messages.len());
-
-    for message in &messages {
+    for message in messages {
         let parsed = parser(message)?;
         results.push(wrapper(parsed));
     }
@@ -1976,8 +2005,7 @@ pub fn parse_spread_instrument(
         .ok_or_else(|| anyhow::anyhow!("`list_time` is required for {}", definition.sprd_id))?;
     let expiration_ns = definition
         .exp_time
-        .map(parse_millisecond_timestamp)
-        .unwrap_or_default();
+        .map_or_default(parse_millisecond_timestamp);
     let ts_event = definition
         .u_time
         .map_or(ts_init, parse_millisecond_timestamp);
@@ -2355,7 +2383,7 @@ impl InstrumentParser for SpotInstrumentParser {
 
         // Parse multiplier as product of ct_mult and ct_val
         let multiplier = parse_multiplier_product(definition)?;
-        let info = build_price_limit_info(definition).map(Params::new);
+        let info = build_instrument_info(definition).map(Params::new);
 
         let instrument = CurrencyPair::builder()
             .instrument_id(common.instrument_id)
@@ -2516,7 +2544,7 @@ pub fn parse_swap_instrument(
     let min_notional: Option<Money> = None;
     let max_price = None; // TBD
     let min_price = None; // TBD
-    let info = build_price_limit_info(definition).map(Params::new);
+    let info = build_instrument_info(definition).map(Params::new);
 
     let instrument = CryptoPerpetual::builder()
         .instrument_id(instrument_id)
@@ -2698,8 +2726,7 @@ pub fn is_xperp_rule_type(rule_type: &str) -> bool {
 }
 
 fn build_futures_info(definition: &OKXInstrument) -> Option<Params> {
-    let mut info = build_price_limit_info(definition).unwrap_or_default();
-
+    let mut info = build_instrument_info(definition).unwrap_or_default();
     if !definition.rule_type.is_empty() {
         info.insert(
             "rule_type".to_string(),
@@ -2710,10 +2737,13 @@ fn build_futures_info(definition: &OKXInstrument) -> Option<Params> {
     (!info.is_empty()).then(|| Params::new(info))
 }
 
-fn build_price_limit_info(
+fn build_instrument_info(
     definition: &OKXInstrument,
 ) -> Option<IndexMap<String, serde_json::Value>> {
     let mut info = IndexMap::new();
+    if let Some(code) = definition.inst_id_code {
+        info.insert(INST_ID_CODE_INFO_KEY.to_owned(), code.into());
+    }
 
     insert_non_empty_info(
         &mut info,
@@ -2742,7 +2772,7 @@ fn build_price_limit_info(
 
     if !definition.trade_quote_ccy_list.is_empty() {
         info.insert(
-            "okx_trade_quote_ccy_list".to_string(),
+            TRADE_QUOTE_CCY_LIST_INFO_KEY.to_owned(),
             serde_json::json!(
                 definition
                     .trade_quote_ccy_list
@@ -2783,13 +2813,18 @@ pub fn parse_option_instrument(
     validate_underlying(definition.inst_id, definition.uly)?;
 
     let context = format!("OPTION instrument {}", definition.inst_id);
-    let (underlying_str, quote_ccy_str) = definition.uly.split_once('-').ok_or_else(|| {
-        anyhow::anyhow!(
-            "Invalid underlying '{}' for {}: expected format 'BASE-QUOTE'",
-            definition.uly,
-            definition.inst_id
-        )
-    })?;
+
+    let (underlying_str, quote_ccy_str) = definition
+        .uly
+        .split_once('-')
+        .filter(|(base, quote)| !base.trim().is_empty() && !quote.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid underlying '{}' for {}: expected format 'BASE-QUOTE'",
+                definition.uly,
+                definition.inst_id
+            )
+        })?;
 
     let instrument_id = parse_instrument_id(definition.inst_id);
     let raw_symbol = Symbol::from_ustr_unchecked(definition.inst_id);
@@ -2807,7 +2842,9 @@ pub fn parse_option_instrument(
             definition.inst_id
         )
     })?;
-    let quote_currency = Currency::get_or_create_crypto_with_context(quote_ccy_str, Some(&context));
+
+    let strike_currency =
+        Currency::get_or_create_crypto_with_context(quote_ccy_str, Some(&context));
     let settlement_currency =
         Currency::get_or_create_crypto_with_context(definition.settle_ccy, Some(&context));
 
@@ -2850,13 +2887,17 @@ pub fn parse_option_instrument(
     })?;
     let multiplier = parse_multiplier_product(definition)?;
     let lot_size = size_increment;
-    let max_quantity = if definition.max_mkt_sz.is_empty() {
+    let (field, raw) = if definition.max_lmt_sz.is_empty() {
+        ("max_mkt_sz", definition.max_mkt_sz.as_str())
+    } else {
+        ("max_lmt_sz", definition.max_lmt_sz.as_str())
+    };
+    let max_quantity = if raw.is_empty() {
         None
     } else {
-        Some(Quantity::from_str(&definition.max_mkt_sz).map_err(|e| {
+        Some(Quantity::from_str(raw).map_err(|e| {
             anyhow::anyhow!(
-                "Failed to parse `max_mkt_sz` '{}' for {}: {e}",
-                definition.max_mkt_sz,
+                "Failed to parse `{field}` '{raw}' for {}: {e}",
                 definition.inst_id
             )
         })?)
@@ -2881,7 +2922,12 @@ pub fn parse_option_instrument(
         .instrument_id(instrument_id)
         .raw_symbol(raw_symbol)
         .underlying(underlying)
-        .quote_currency(quote_currency)
+        .quote_currency(if is_inverse {
+            settlement_currency
+        } else {
+            strike_currency
+        })
+        .strike_currency(strike_currency)
         .settlement_currency(settlement_currency)
         .is_inverse(is_inverse)
         .option_kind(option_kind)
@@ -2902,6 +2948,9 @@ pub fn parse_option_instrument(
         .maybe_min_price(min_price)
         .maybe_margin_init(margin_init)
         .maybe_margin_maint(margin_maint)
+        .exercise_style(ExerciseStyle::European)
+        .settlement_type(SettlementType::Cash)
+        .maybe_info(build_instrument_info(definition).map(Params::new))
         .ts_event(ts_init)
         .ts_init(ts_init)
         .build()
@@ -2962,7 +3011,7 @@ fn build_event_contract_info(definition: &OKXInstrument) -> anyhow::Result<Param
 
     if let Some(inst_id_code) = definition.inst_id_code {
         map.insert(
-            "inst_id_code".to_string(),
+            INST_ID_CODE_INFO_KEY.to_owned(),
             serde_json::Value::Number(inst_id_code.into()),
         );
     }
@@ -2995,12 +3044,10 @@ pub fn parse_event_contract_instrument(
 
     let activation_ns = definition
         .list_time
-        .map(parse_millisecond_timestamp)
-        .unwrap_or_default();
+        .map_or_default(parse_millisecond_timestamp);
     let expiration_ns = definition
         .exp_time
-        .map(parse_millisecond_timestamp)
-        .unwrap_or_default();
+        .map_or_default(parse_millisecond_timestamp);
     let asset_class = okx_inst_category_to_asset_class(definition.inst_category);
     let info = build_event_contract_info(definition)?;
 
@@ -3154,6 +3201,8 @@ pub(crate) fn parse_account_state_with_source(
         }
     }
 
+    let balances_complete = balances.len() == okx_account.details.len();
+
     // Ensure at least one balance exists (Nautilus requires non-empty balances)
     // OKX may return empty details for certain account configurations
     if balances.is_empty() {
@@ -3216,6 +3265,15 @@ pub(crate) fn parse_account_state_with_source(
             .ok_or_else(|| anyhow::anyhow!("Account timestamp overflows nanoseconds"))?,
     );
 
+    let complete_rest =
+        balances_complete && matches!(info.update, super::account::OKXAccountUpdate::Rest);
+    let mut params = info.into_params().to_shared_map();
+    if complete_rest {
+        params.insert(
+            BALANCES_SNAPSHOT_COMPLETE_INFO_KEY.to_string(),
+            std::sync::Arc::new(serde_json::Value::Bool(true)),
+        );
+    }
     Ok(AccountState::new(
         account_id,
         account_type,
@@ -3227,7 +3285,7 @@ pub(crate) fn parse_account_state_with_source(
         ts_init,
         None,
     )
-    .with_info(Some(info.into_params())))
+    .with_info(Some(nautilus_core::Params::from_shared(params))))
 }
 
 /// Converts an optional `UnixNanos` to an optional `Timestamp`.
@@ -3296,6 +3354,25 @@ mod tests {
         assert_eq!(evidence.constraints[1].amount, expected);
         assert_eq!(evidence.constraints[1].currency, Some(Currency::USDT()));
         assert_eq!(evidence.requires_fresh_query, expected.is_none());
+    }
+
+    #[rstest]
+    fn invalid_order_trade_identity_stays_unresolved() {
+        let response: OKXResponse<OKXOrderHistory> =
+            serde_json::from_str(&load_test_json("http_get_orders_history.json")).unwrap();
+        let mut order = response.data[0].clone();
+        order.trade_id = Ustr::from("1".repeat(37).as_str());
+        let account = AccountId::from("OKX-001");
+        let instrument = InstrumentId::from("BTC-USDT.OKX");
+        let incomplete =
+            parse_incomplete_order_fill(&order, account, instrument, UnixNanos::default());
+        assert!(incomplete.unrepresentable_values);
+        assert!(!incomplete.trade_id_placeholder);
+        assert_eq!(incomplete.trade_id, None);
+        let fee = parse_rest_order_fee_evidence(&order, account, instrument, UnixNanos::default())
+            .unwrap();
+        assert!(fee.unrepresentable_values);
+        assert_eq!(fee.anchor_trade_id, None);
     }
 
     #[rstest]
@@ -3457,28 +3534,18 @@ mod tests {
 
     #[rstest]
     fn test_parse_fee_currency_with_unknown_code() {
-        // Unknown currency code should create a new Currency (8 decimals, crypto)
         let result = parse_fee_currency("NEWTOKEN", dec!(0.5), || "test context".to_string());
         assert_eq!(result.code, "NEWTOKEN");
         assert_eq!(result.precision, 8);
     }
 
     #[rstest]
-    fn test_parse_balance_field_valid() {
-        let result = parse_balance_field("100.5", "test_field", "BTC");
-        assert_eq!(result, Some(dec!(100.5)));
-    }
-
-    #[rstest]
-    fn test_parse_balance_field_invalid_numeric() {
-        let result = parse_balance_field("not_a_number", "test_field", "BTC");
-        assert!(result.is_none());
-    }
-
-    #[rstest]
-    fn test_parse_balance_field_empty() {
-        let result = parse_balance_field("", "test_field", "BTC");
-        assert!(result.is_none());
+    #[case::valid("100.5", Some(dec!(100.5)))]
+    #[case::invalid_numeric("not_a_number", None)]
+    #[case::empty("", None)]
+    fn test_parse_balance_field(#[case] value: &str, #[case] expected: Option<Decimal>) {
+        let result = parse_balance_field(value, "test_field", "BTC");
+        assert_eq!(result, expected);
     }
 
     // Note: Tests for parse_account_state with edge cases (empty currency codes, invalid values)
@@ -3815,19 +3882,6 @@ mod tests {
         assert_eq!(cases[0].value, Some(12345));
         assert_eq!(cases[1].value, None);
         assert_eq!(cases[2].value, None);
-    }
-
-    #[rstest]
-    fn test_parse_error_handling() {
-        // Test error handling with invalid price string
-        let invalid_price = "invalid-price";
-        let result = crate::common::parse::parse_price(invalid_price, 2);
-        result.unwrap_err();
-
-        // Test error handling with invalid quantity string
-        let invalid_quantity = "invalid-quantity";
-        let result = crate::common::parse::parse_quantity(invalid_quantity, 8);
-        result.unwrap_err();
     }
 
     #[rstest]
@@ -4536,6 +4590,10 @@ mod tests {
         let instrument =
             parse_option_instrument(okx_inst, None, None, UnixNanos::default()).unwrap();
 
+        let InstrumentAny::CryptoOption(option) = &instrument else {
+            panic!("Expected CryptoOption, was {instrument:?}");
+        };
+
         assert_eq!(
             instrument.id(),
             InstrumentId::from("BTC-USD-241217-92000-C.OKX")
@@ -4545,7 +4603,8 @@ mod tests {
             Symbol::from("BTC-USD-241217-92000-C")
         );
         assert_eq!(instrument.base_currency(), Some(Currency::BTC()));
-        assert_eq!(instrument.quote_currency(), Currency::USD());
+        assert_eq!(instrument.quote_currency(), Currency::BTC());
+        assert_eq!(option.strike_currency, Currency::USD());
         assert_eq!(instrument.settlement_currency(), Currency::BTC());
         assert!(instrument.is_inverse());
         assert_eq!(instrument.price_precision(), 4);
@@ -4555,11 +4614,45 @@ mod tests {
         assert_eq!(instrument.multiplier(), Quantity::from("0.01"));
         assert_eq!(instrument.lot_size(), Some(Quantity::from(1)));
         assert_eq!(instrument.min_quantity(), Some(Quantity::from(1)));
-        assert_eq!(instrument.max_quantity(), Some(Quantity::from(5000)));
+        assert_eq!(instrument.max_quantity(), Some(Quantity::from(1_000_000)));
         assert_eq!(instrument.max_notional(), None);
         assert_eq!(instrument.min_notional(), None);
         assert_eq!(instrument.max_price(), None);
         assert_eq!(instrument.min_price(), None);
+        assert_eq!(option.option_kind, OptionKind::Call);
+        assert_eq!(option.exercise_style, Some(ExerciseStyle::European));
+        assert_eq!(option.settlement_type, Some(SettlementType::Cash));
+    }
+
+    #[rstest]
+    #[case::fallback_to_max_mkt_sz("", "5000", Some(5000), None)]
+    #[case::both_empty("", "", None, None)]
+    #[case::prefers_max_lmt_sz("2", "5000", Some(2), None)]
+    #[case::ignores_invalid_max_mkt_sz_when_max_lmt_sz_present("2", "bad", Some(2), None)]
+    #[case::invalid_max_lmt_sz("bad", "5000", None, Some("max_lmt_sz"))]
+    #[case::invalid_max_mkt_sz_fallback("", "bad", None, Some("max_mkt_sz"))]
+    fn test_parse_option_instrument_max_quantity(
+        #[case] limit: &str,
+        #[case] market: &str,
+        #[case] expected: Option<u64>,
+        #[case] error_field: Option<&str>,
+    ) {
+        let json_data = load_test_json("http_get_instruments_option.json");
+        let mut response: OKXResponse<OKXInstrument> = serde_json::from_str(&json_data).unwrap();
+        let definition = response.data.first_mut().unwrap();
+        definition.max_lmt_sz = limit.to_string();
+        definition.max_mkt_sz = market.to_string();
+
+        let result = parse_option_instrument(definition, None, None, UnixNanos::default());
+        if let Some(field) = error_field {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("Failed to parse `{field}`")),
+                "{error}"
+            );
+        } else {
+            assert_eq!(result.unwrap().max_quantity(), expected.map(Quantity::from));
+        }
     }
 
     #[rstest]
@@ -4583,6 +4676,7 @@ mod tests {
         assert_eq!(account_state.balances.len(), 1);
         assert_eq!(account_state.margins.len(), 0); // No margins in this test data (spot account)
         assert!(account_state.is_reported);
+        assert!(account_state.info.as_ref().unwrap().contains_key("okx"));
 
         // Check the USDT balance details
         let usdt_balance = &account_state.balances[0];
@@ -4596,74 +4690,47 @@ mod tests {
     }
 
     #[rstest]
+    fn test_parse_account_state_completeness() {
+        let response: OKXResponse<OKXAccount> =
+            serde_json::from_str(&load_test_json("http_get_account_balance.json")).unwrap();
+        let valid = response.data[0].clone();
+        let mut invalid = valid.clone();
+        invalid.details[0].cash_bal = "not-a-number".to_string();
+        let empty_json: serde_json::Value =
+            serde_json::from_str(&load_test_json("ws_account_empty.json")).unwrap();
+        let empty: OKXAccount = serde_json::from_value(empty_json["data"][0].clone()).unwrap();
+        let account_id = AccountId::new("OKX-001");
+
+        let complete = |raw: &OKXAccount| {
+            parse_account_state_with_source(
+                raw,
+                account_id,
+                AccountType::Cash,
+                UnixNanos::default(),
+                super::super::account::OKXAccountUpdate::Rest,
+                None,
+            )
+            .unwrap()
+            .info
+            .as_ref()
+            .unwrap()
+            .contains_key(BALANCES_SNAPSHOT_COMPLETE_INFO_KEY)
+        };
+        let valid_complete = complete(&valid);
+        let invalid_complete = complete(&invalid);
+        let empty_complete = complete(&empty);
+
+        assert!(valid_complete);
+        assert!(!invalid_complete);
+        assert!(empty_complete);
+    }
+
+    #[rstest]
     fn test_parse_account_state_with_margins() {
         // Create test data with margin requirements
-        let account_json = r#"{
-            "adjEq": "10000.0",
-            "borrowFroz": "0",
-            "details": [{
-                "accAvgPx": "",
-                "availBal": "8000.0",
-                "availEq": "8000.0",
-                "borrowFroz": "0",
-                "cashBal": "10000.0",
-                "ccy": "USDT",
-                "clSpotInUseAmt": "0",
-                "coinUsdPrice": "1.0",
-                "colBorrAutoConversion": "0",
-                "collateralEnabled": false,
-                "collateralRestrict": false,
-                "crossLiab": "0",
-                "disEq": "10000.0",
-                "eq": "10000.0",
-                "eqUsd": "10000.0",
-                "fixedBal": "0",
-                "frozenBal": "2000.0",
-                "imr": "0",
-                "interest": "0",
-                "isoEq": "0",
-                "isoLiab": "0",
-                "isoUpl": "0",
-                "liab": "0",
-                "maxLoan": "0",
-                "mgnRatio": "0",
-                "maxSpotInUseAmt": "0",
-                "mmr": "0",
-                "notionalLever": "0",
-                "openAvgPx": "",
-                "ordFrozen": "2000.0",
-                "rewardBal": "0",
-                "smtSyncEq": "0",
-                "spotBal": "0",
-                "spotCopyTradingEq": "0",
-                "spotInUseAmt": "0",
-                "spotIsoBal": "0",
-                "spotUpl": "0",
-                "spotUplRatio": "0",
-                "stgyEq": "0",
-                "totalPnl": "0",
-                "totalPnlRatio": "0",
-                "twap": "0",
-                "uTime": "1704067200000",
-                "upl": "0",
-                "uplLiab": "0"
-            }],
-            "imr": "500.25",
-            "isoEq": "0",
-            "mgnRatio": "20.5",
-            "mmr": "250.75",
-            "notionalUsd": "5000.0",
-            "notionalUsdForBorrow": "0",
-            "notionalUsdForFutures": "0",
-            "notionalUsdForOption": "0",
-            "notionalUsdForSwap": "5000.0",
-            "ordFroz": "2000.0",
-            "totalEq": "10000.0",
-            "uTime": "1704067200000",
-            "upl": "0"
-        }"#;
+        let account_json = load_test_json("http_get_account_balance_with_margins.json");
 
-        let okx_account: OKXAccount = serde_json::from_str(account_json).unwrap();
+        let okx_account: OKXAccount = serde_json::from_str(&account_json).unwrap();
         let account_id = AccountId::new("OKX-001");
         let account_state = parse_account_state(
             &okx_account,
@@ -4698,72 +4765,9 @@ mod tests {
     #[rstest]
     fn test_parse_account_state_empty_margins() {
         // Create test data with empty margin strings (common for spot accounts)
-        let account_json = r#"{
-            "adjEq": "",
-            "borrowFroz": "",
-            "details": [{
-                "accAvgPx": "",
-                "availBal": "1000.0",
-                "availEq": "1000.0",
-                "borrowFroz": "0",
-                "cashBal": "1000.0",
-                "ccy": "BTC",
-                "clSpotInUseAmt": "0",
-                "coinUsdPrice": "50000.0",
-                "colBorrAutoConversion": "0",
-                "collateralEnabled": false,
-                "collateralRestrict": false,
-                "crossLiab": "0",
-                "disEq": "50000.0",
-                "eq": "1000.0",
-                "eqUsd": "50000.0",
-                "fixedBal": "0",
-                "frozenBal": "0",
-                "imr": "0",
-                "interest": "0",
-                "isoEq": "0",
-                "isoLiab": "0",
-                "isoUpl": "0",
-                "liab": "0",
-                "maxLoan": "0",
-                "mgnRatio": "0",
-                "maxSpotInUseAmt": "0",
-                "mmr": "0",
-                "notionalLever": "0",
-                "openAvgPx": "",
-                "ordFrozen": "0",
-                "rewardBal": "0",
-                "smtSyncEq": "0",
-                "spotBal": "0",
-                "spotCopyTradingEq": "0",
-                "spotInUseAmt": "0",
-                "spotIsoBal": "0",
-                "spotUpl": "0",
-                "spotUplRatio": "0",
-                "stgyEq": "0",
-                "totalPnl": "0",
-                "totalPnlRatio": "0",
-                "twap": "0",
-                "uTime": "1704067200000",
-                "upl": "0",
-                "uplLiab": "0"
-            }],
-            "imr": "",
-            "isoEq": "0",
-            "mgnRatio": "",
-            "mmr": "",
-            "notionalUsd": "",
-            "notionalUsdForBorrow": "",
-            "notionalUsdForFutures": "",
-            "notionalUsdForOption": "",
-            "notionalUsdForSwap": "",
-            "ordFroz": "",
-            "totalEq": "50000.0",
-            "uTime": "1704067200000",
-            "upl": "0"
-        }"#;
+        let account_json = load_test_json("http_get_account_balance_empty_margins.json");
 
-        let okx_account: OKXAccount = serde_json::from_str(account_json).unwrap();
+        let okx_account: OKXAccount = serde_json::from_str(&account_json).unwrap();
         let account_id = AccountId::new("OKX-SPOT");
         let account_state = parse_account_state(
             &okx_account,
@@ -4780,50 +4784,6 @@ mod tests {
         // Check the BTC balance
         let btc_balance = &account_state.balances[0];
         assert_eq!(btc_balance.total, Money::new(1000.0, Currency::BTC()));
-    }
-
-    #[rstest]
-    fn test_parse_account_state_empty_balance_account() {
-        // Reproduces GH-3772: OKX returns empty strings for numeric fields
-        // when the account has zero balance and no positions
-        let account_json = r#"{
-            "adjEq": "",
-            "borrowFroz": "",
-            "details": [],
-            "imr": "",
-            "isoEq": "0",
-            "mgnRatio": "",
-            "mmr": "",
-            "notionalUsd": "",
-            "notionalUsdForBorrow": "",
-            "notionalUsdForFutures": "",
-            "notionalUsdForOption": "",
-            "notionalUsdForSwap": "",
-            "ordFroz": "",
-            "totalEq": "0",
-            "uTime": "1774795570586",
-            "upl": ""
-        }"#;
-
-        let okx_account: OKXAccount = serde_json::from_str(account_json).unwrap();
-        let account_id = AccountId::new("OKX-001");
-        let account_state = parse_account_state(
-            &okx_account,
-            account_id,
-            AccountType::Margin,
-            UnixNanos::default(),
-        )
-        .unwrap();
-
-        assert_eq!(account_state.account_id, account_id);
-        assert_eq!(account_state.account_type, AccountType::Margin);
-        assert_eq!(account_state.margins.len(), 0);
-
-        assert_eq!(account_state.balances.len(), 1);
-        let balance = &account_state.balances[0];
-        assert_eq!(balance.total, Money::new(0.0, Currency::USD()));
-        assert_eq!(balance.free, Money::new(0.0, Currency::USD()));
-        assert_eq!(balance.locked, Money::new(0.0, Currency::USD()));
     }
 
     #[rstest]
@@ -5171,19 +5131,6 @@ mod tests {
     }
 
     #[rstest]
-    fn test_deserialize_empty_string_as_none() {
-        let json_with_empty = r#""""#;
-        let result: Option<String> = serde_json::from_str(json_with_empty).unwrap();
-        let processed = result.filter(|s| !s.is_empty());
-        assert_eq!(processed, None);
-
-        let json_with_value = r#""test_value""#;
-        let result: Option<String> = serde_json::from_str(json_with_value).unwrap();
-        let processed = result.filter(|s| !s.is_empty());
-        assert_eq!(processed, Some("test_value".to_string()));
-    }
-
-    #[rstest]
     fn test_deserialize_string_to_u64() {
         use serde::Deserialize;
 
@@ -5281,7 +5228,12 @@ mod tests {
 
     #[rstest]
     #[case("tradeId", serde_json::json!(""))]
+    #[case("tradeId", serde_json::json!("0"))]
+    #[case("tradeId", serde_json::json!(" 0 "))]
+    #[case("tradeId", serde_json::json!("1".repeat(37)))]
+    #[case("clOrdId", serde_json::json!("   "))]
     #[case("ordId", serde_json::json!(""))]
+    #[case("ordId", serde_json::json!("\u{e9}"))]
     #[case("feeCcy", serde_json::json!(""))]
     #[case("fillTime", serde_json::json!(null))]
     #[case("fillTime", serde_json::json!("0"))]
@@ -5389,70 +5341,91 @@ mod tests {
     }
 
     #[rstest]
-    fn test_deserialize_vip_level_all_formats() {
-        use serde::Deserialize;
-        use serde_json;
+    fn test_okx_bar_channel_mappings() {
+        let regular_cases = [
+            (OKXWsChannel::Candle1Second, BAR_SPEC_1_SECOND_LAST),
+            (OKXWsChannel::Candle1Minute, BAR_SPEC_1_MINUTE_LAST),
+            (OKXWsChannel::Candle3Minute, BAR_SPEC_3_MINUTE_LAST),
+            (OKXWsChannel::Candle5Minute, BAR_SPEC_5_MINUTE_LAST),
+            (OKXWsChannel::Candle15Minute, BAR_SPEC_15_MINUTE_LAST),
+            (OKXWsChannel::Candle30Minute, BAR_SPEC_30_MINUTE_LAST),
+            (OKXWsChannel::Candle1Hour, BAR_SPEC_1_HOUR_LAST),
+            (OKXWsChannel::Candle2Hour, BAR_SPEC_2_HOUR_LAST),
+            (OKXWsChannel::Candle4Hour, BAR_SPEC_4_HOUR_LAST),
+            (OKXWsChannel::Candle6Hour, BAR_SPEC_6_HOUR_LAST),
+            (OKXWsChannel::Candle12Hour, BAR_SPEC_12_HOUR_LAST),
+            (OKXWsChannel::Candle1Day, BAR_SPEC_1_DAY_LAST),
+            (OKXWsChannel::Candle2Day, BAR_SPEC_2_DAY_LAST),
+            (OKXWsChannel::Candle3Day, BAR_SPEC_3_DAY_LAST),
+            (OKXWsChannel::Candle5Day, BAR_SPEC_5_DAY_LAST),
+            (OKXWsChannel::Candle1Week, BAR_SPEC_1_WEEK_LAST),
+            (OKXWsChannel::Candle1Month, BAR_SPEC_1_MONTH_LAST),
+            (OKXWsChannel::Candle3Month, BAR_SPEC_3_MONTH_LAST),
+            (OKXWsChannel::Candle6Month, BAR_SPEC_6_MONTH_LAST),
+            (OKXWsChannel::Candle1Year, BAR_SPEC_12_MONTH_LAST),
+        ];
 
-        #[derive(Deserialize)]
-        struct TestFeeRate {
-            #[serde(deserialize_with = "crate::common::parse::deserialize_vip_level")]
-            level: OKXVipLevel,
+        for (channel, bar_spec) in regular_cases {
+            assert_eq!(okx_channel_to_bar_spec(&channel), Some(bar_spec));
+            assert_eq!(bar_spec_as_okx_channel(bar_spec).unwrap(), channel);
         }
 
-        // Test VIP prefix format
-        let json = r#"{"level":"VIP4"}"#;
-        let result: TestFeeRate = serde_json::from_str(json).unwrap();
-        assert_eq!(result.level, OKXVipLevel::Vip4);
+        let mark_price_cases = [
+            (OKXWsChannel::MarkPriceCandle1Second, BAR_SPEC_1_SECOND_LAST),
+            (OKXWsChannel::MarkPriceCandle1Minute, BAR_SPEC_1_MINUTE_LAST),
+            (OKXWsChannel::MarkPriceCandle3Minute, BAR_SPEC_3_MINUTE_LAST),
+            (OKXWsChannel::MarkPriceCandle5Minute, BAR_SPEC_5_MINUTE_LAST),
+            (
+                OKXWsChannel::MarkPriceCandle15Minute,
+                BAR_SPEC_15_MINUTE_LAST,
+            ),
+            (
+                OKXWsChannel::MarkPriceCandle30Minute,
+                BAR_SPEC_30_MINUTE_LAST,
+            ),
+            (OKXWsChannel::MarkPriceCandle1Hour, BAR_SPEC_1_HOUR_LAST),
+            (OKXWsChannel::MarkPriceCandle2Hour, BAR_SPEC_2_HOUR_LAST),
+            (OKXWsChannel::MarkPriceCandle4Hour, BAR_SPEC_4_HOUR_LAST),
+            (OKXWsChannel::MarkPriceCandle6Hour, BAR_SPEC_6_HOUR_LAST),
+            (OKXWsChannel::MarkPriceCandle12Hour, BAR_SPEC_12_HOUR_LAST),
+            (OKXWsChannel::MarkPriceCandle1Day, BAR_SPEC_1_DAY_LAST),
+            (OKXWsChannel::MarkPriceCandle2Day, BAR_SPEC_2_DAY_LAST),
+            (OKXWsChannel::MarkPriceCandle3Day, BAR_SPEC_3_DAY_LAST),
+            (OKXWsChannel::MarkPriceCandle5Day, BAR_SPEC_5_DAY_LAST),
+            (OKXWsChannel::MarkPriceCandle1Week, BAR_SPEC_1_WEEK_LAST),
+            (OKXWsChannel::MarkPriceCandle1Month, BAR_SPEC_1_MONTH_LAST),
+            (OKXWsChannel::MarkPriceCandle3Month, BAR_SPEC_3_MONTH_LAST),
+        ];
 
-        let json = r#"{"level":"VIP5"}"#;
-        let result: TestFeeRate = serde_json::from_str(json).unwrap();
-        assert_eq!(result.level, OKXVipLevel::Vip5);
+        for (channel, bar_spec) in mark_price_cases {
+            assert_eq!(okx_channel_to_bar_spec(&channel), Some(bar_spec));
+            assert_eq!(
+                bar_spec_as_okx_mark_price_channel(bar_spec).unwrap(),
+                channel
+            );
+        }
 
-        // Test Lv prefix format
-        let json = r#"{"level":"Lv1"}"#;
-        let result: TestFeeRate = serde_json::from_str(json).unwrap();
-        assert_eq!(result.level, OKXVipLevel::Vip1);
-
-        let json = r#"{"level":"Lv0"}"#;
-        let result: TestFeeRate = serde_json::from_str(json).unwrap();
-        assert_eq!(result.level, OKXVipLevel::Vip0);
-
-        let json = r#"{"level":"Lv9"}"#;
-        let result: TestFeeRate = serde_json::from_str(json).unwrap();
-        assert_eq!(result.level, OKXVipLevel::Vip9);
+        assert_eq!(okx_channel_to_bar_spec(&OKXWsChannel::Trades), None);
     }
 
     #[rstest]
-    fn test_deserialize_vip_level_empty_string() {
-        use serde::Deserialize;
-        use serde_json;
-
-        #[derive(Deserialize)]
+    #[case::vip_prefix_4("VIP4", OKXVipLevel::Vip4)]
+    #[case::vip_prefix_5("VIP5", OKXVipLevel::Vip5)]
+    #[case::lv_prefix_1("Lv1", OKXVipLevel::Vip1)]
+    #[case::lv_prefix_0("Lv0", OKXVipLevel::Vip0)]
+    #[case::lv_prefix_9("Lv9", OKXVipLevel::Vip9)]
+    #[case::empty_defaults_to_vip0("", OKXVipLevel::Vip0)]
+    #[case::without_prefix("5", OKXVipLevel::Vip5)]
+    fn test_deserialize_vip_level(#[case] raw: &str, #[case] expected: OKXVipLevel) {
+        #[derive(serde::Deserialize)]
         struct TestFeeRate {
             #[serde(deserialize_with = "crate::common::parse::deserialize_vip_level")]
             level: OKXVipLevel,
         }
 
-        // Empty string should default to VIP0
-        let json = r#"{"level":""}"#;
-        let result: TestFeeRate = serde_json::from_str(json).unwrap();
-        assert_eq!(result.level, OKXVipLevel::Vip0);
-    }
-
-    #[rstest]
-    fn test_deserialize_vip_level_without_prefix() {
-        use serde::Deserialize;
-        use serde_json;
-
-        #[derive(Deserialize)]
-        struct TestFeeRate {
-            #[serde(deserialize_with = "crate::common::parse::deserialize_vip_level")]
-            level: OKXVipLevel,
-        }
-
-        let json = r#"{"level":"5"}"#;
-        let result: TestFeeRate = serde_json::from_str(json).unwrap();
-        assert_eq!(result.level, OKXVipLevel::Vip5);
+        let json = format!(r#"{{"level":"{raw}"}}"#);
+        let result: TestFeeRate = serde_json::from_str(&json).unwrap();
+        assert_eq!(result.level, expected);
     }
 
     #[rstest]
@@ -6283,6 +6256,28 @@ mod tests {
     }
 
     #[rstest]
+    #[case("BTC-")]
+    #[case("BTC- ")]
+    #[case("-USD")]
+    fn test_parse_option_instrument_incomplete_underlying(#[case] underlying: &str) {
+        let json = load_test_json("http_get_instruments_option.json");
+        let mut response: OKXResponse<OKXInstrument> = serde_json::from_str(&json).unwrap();
+        let definition = &mut response.data[0];
+        definition.uly = Ustr::from(underlying);
+
+        let error =
+            parse_option_instrument(definition, None, None, UnixNanos::default()).unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Invalid underlying '{underlying}' for {}: expected format 'BASE-QUOTE'",
+                definition.inst_id
+            )
+        );
+    }
+
+    #[rstest]
     fn test_parse_option_instrument_empty_underlying_returns_error() {
         let instrument = OKXInstrument {
             inst_type: OKXInstrumentType::Option,
@@ -6333,539 +6328,49 @@ mod tests {
     }
 
     #[rstest]
-    fn test_parse_spot_margin_position_from_balance_short_usdt() {
-        let balance = OKXBalanceDetail {
-            ccy: Ustr::from("ENA"),
-            liab: "130047.3610487126".to_string(),
-            spot_in_use_amt: "-129950".to_string(),
-            cross_liab: "130047.3610487126".to_string(),
-            eq: "-130047.3610487126".to_string(),
-            u_time: 1_704_067_200_000,
-            avail_bal: "0".to_string(),
-            avail_eq: "0".to_string(),
-            borrow_froz: "0".to_string(),
-            cash_bal: "0".to_string(),
-            dis_eq: "0".to_string(),
-            eq_usd: "0".to_string(),
-            smt_sync_eq: "0".to_string(),
-            spot_copy_trading_eq: "0".to_string(),
-            fixed_bal: "0".to_string(),
-            frozen_bal: "0".to_string(),
-            imr: "0".to_string(),
-            interest: "0".to_string(),
-            iso_eq: "0".to_string(),
-            iso_liab: "0".to_string(),
-            iso_upl: "0".to_string(),
-            max_loan: "0".to_string(),
-            mgn_ratio: "0".to_string(),
-            mmr: "0".to_string(),
-            notional_lever: "0".to_string(),
-            ord_frozen: "0".to_string(),
-            reward_bal: "0".to_string(),
-            cl_spot_in_use_amt: "0".to_string(),
-            max_spot_in_use_amt: "0".to_string(),
-            spot_iso_bal: "0".to_string(),
-            stgy_eq: "0".to_string(),
-            twap: "0".to_string(),
-            upl: "0".to_string(),
-            upl_liab: "0".to_string(),
-            spot_bal: "0".to_string(),
-            open_avg_px: "0".to_string(),
-            acc_avg_px: "0".to_string(),
-            spot_upl: "0".to_string(),
-            spot_upl_ratio: "0".to_string(),
-            total_pnl: "0".to_string(),
-            total_pnl_ratio: "0".to_string(),
-        };
-
-        let account_id = AccountId::new("OKX-001");
-        let size_precision = 2;
-        let ts_init = UnixNanos::default();
-
-        let result = parse_spot_margin_position_from_balance(
-            &balance,
-            account_id,
-            InstrumentId::from_str(&format!("{}-USDT.OKX", balance.ccy.as_str())).unwrap(),
-            size_precision,
-            ts_init,
-        )
-        .unwrap();
-
-        assert!(result.is_some());
-        let report = result.unwrap();
-        assert_eq!(report.account_id, account_id);
-        assert_eq!(report.instrument_id.to_string(), "ENA-USDT.OKX".to_string());
-        assert_eq!(report.position_side, PositionSide::Short);
-        assert_eq!(report.quantity.to_string(), "129950.00");
-    }
-
-    #[rstest]
-    fn test_parse_spot_margin_position_from_balance_long() {
-        let balance = OKXBalanceDetail {
-            ccy: Ustr::from("BTC"),
-            liab: "1.5".to_string(),
-            spot_in_use_amt: "1.2".to_string(),
-            cross_liab: "1.5".to_string(),
-            eq: "1.2".to_string(),
-            u_time: 1_704_067_200_000,
-            avail_bal: "0".to_string(),
-            avail_eq: "0".to_string(),
-            borrow_froz: "0".to_string(),
-            cash_bal: "0".to_string(),
-            dis_eq: "0".to_string(),
-            eq_usd: "0".to_string(),
-            smt_sync_eq: "0".to_string(),
-            spot_copy_trading_eq: "0".to_string(),
-            fixed_bal: "0".to_string(),
-            frozen_bal: "0".to_string(),
-            imr: "0".to_string(),
-            interest: "0".to_string(),
-            iso_eq: "0".to_string(),
-            iso_liab: "0".to_string(),
-            iso_upl: "0".to_string(),
-            max_loan: "0".to_string(),
-            mgn_ratio: "0".to_string(),
-            mmr: "0".to_string(),
-            notional_lever: "0".to_string(),
-            ord_frozen: "0".to_string(),
-            reward_bal: "0".to_string(),
-            cl_spot_in_use_amt: "0".to_string(),
-            max_spot_in_use_amt: "0".to_string(),
-            spot_iso_bal: "0".to_string(),
-            stgy_eq: "0".to_string(),
-            twap: "0".to_string(),
-            upl: "0".to_string(),
-            upl_liab: "0".to_string(),
-            spot_bal: "0".to_string(),
-            open_avg_px: "0".to_string(),
-            acc_avg_px: "0".to_string(),
-            spot_upl: "0".to_string(),
-            spot_upl_ratio: "0".to_string(),
-            total_pnl: "0".to_string(),
-            total_pnl_ratio: "0".to_string(),
-        };
-
-        let account_id = AccountId::new("OKX-001");
-        let size_precision = 8;
-        let ts_init = UnixNanos::default();
-
-        let result = parse_spot_margin_position_from_balance(
-            &balance,
-            account_id,
-            InstrumentId::from_str(&format!("{}-USDT.OKX", balance.ccy.as_str())).unwrap(),
-            size_precision,
-            ts_init,
-        )
-        .unwrap();
-
-        assert!(result.is_some());
-        let report = result.unwrap();
-        assert_eq!(report.position_side, PositionSide::Long);
-        assert_eq!(report.quantity.to_string(), "1.20000000");
-    }
-
-    #[rstest]
-    fn test_parse_spot_margin_position_from_balance_usdc_quote() {
-        let balance = OKXBalanceDetail {
-            ccy: Ustr::from("ETH"),
-            liab: "10.5".to_string(),
-            spot_in_use_amt: "-10.0".to_string(),
-            cross_liab: "10.5".to_string(),
-            eq: "-10.0".to_string(),
-            u_time: 1_704_067_200_000,
-            avail_bal: "0".to_string(),
-            avail_eq: "0".to_string(),
-            borrow_froz: "0".to_string(),
-            cash_bal: "0".to_string(),
-            dis_eq: "0".to_string(),
-            eq_usd: "0".to_string(),
-            smt_sync_eq: "0".to_string(),
-            spot_copy_trading_eq: "0".to_string(),
-            fixed_bal: "0".to_string(),
-            frozen_bal: "0".to_string(),
-            imr: "0".to_string(),
-            interest: "0".to_string(),
-            iso_eq: "0".to_string(),
-            iso_liab: "0".to_string(),
-            iso_upl: "0".to_string(),
-            max_loan: "0".to_string(),
-            mgn_ratio: "0".to_string(),
-            mmr: "0".to_string(),
-            notional_lever: "0".to_string(),
-            ord_frozen: "0".to_string(),
-            reward_bal: "0".to_string(),
-            cl_spot_in_use_amt: "0".to_string(),
-            max_spot_in_use_amt: "0".to_string(),
-            spot_iso_bal: "0".to_string(),
-            stgy_eq: "0".to_string(),
-            twap: "0".to_string(),
-            upl: "0".to_string(),
-            upl_liab: "0".to_string(),
-            spot_bal: "0".to_string(),
-            open_avg_px: "0".to_string(),
-            acc_avg_px: "0".to_string(),
-            spot_upl: "0".to_string(),
-            spot_upl_ratio: "0".to_string(),
-            total_pnl: "0".to_string(),
-            total_pnl_ratio: "0".to_string(),
-        };
-
-        let account_id = AccountId::new("OKX-001");
-        let size_precision = 6;
-        let ts_init = UnixNanos::default();
-
-        let result = parse_spot_margin_position_from_balance(
-            &balance,
-            account_id,
-            InstrumentId::from_str(&format!("{}-USDT.OKX", balance.ccy.as_str())).unwrap(),
-            size_precision,
-            ts_init,
-        )
-        .unwrap();
-
-        assert!(result.is_some());
-        let report = result.unwrap();
-        assert_eq!(report.position_side, PositionSide::Short);
-        assert_eq!(report.quantity.to_string(), "10.000000");
-        assert!(report.instrument_id.to_string().contains("ETH-"));
-    }
-
-    #[rstest]
-    fn test_parse_spot_margin_position_from_balance_no_position() {
-        let balance = OKXBalanceDetail {
-            ccy: Ustr::from("USDT"),
-            liab: "0".to_string(),
-            spot_in_use_amt: "0".to_string(),
-            cross_liab: "0".to_string(),
-            eq: "1000.5".to_string(),
-            u_time: 1_704_067_200_000,
-            avail_bal: "1000.5".to_string(),
-            avail_eq: "1000.5".to_string(),
-            borrow_froz: "0".to_string(),
-            cash_bal: "1000.5".to_string(),
-            dis_eq: "0".to_string(),
-            eq_usd: "1000.5".to_string(),
-            smt_sync_eq: "0".to_string(),
-            spot_copy_trading_eq: "0".to_string(),
-            fixed_bal: "0".to_string(),
-            frozen_bal: "0".to_string(),
-            imr: "0".to_string(),
-            interest: "0".to_string(),
-            iso_eq: "0".to_string(),
-            iso_liab: "0".to_string(),
-            iso_upl: "0".to_string(),
-            max_loan: "0".to_string(),
-            mgn_ratio: "0".to_string(),
-            mmr: "0".to_string(),
-            notional_lever: "0".to_string(),
-            ord_frozen: "0".to_string(),
-            reward_bal: "0".to_string(),
-            cl_spot_in_use_amt: "0".to_string(),
-            max_spot_in_use_amt: "0".to_string(),
-            spot_iso_bal: "0".to_string(),
-            stgy_eq: "0".to_string(),
-            twap: "0".to_string(),
-            upl: "0".to_string(),
-            upl_liab: "0".to_string(),
-            spot_bal: "1000.5".to_string(),
-            open_avg_px: "0".to_string(),
-            acc_avg_px: "0".to_string(),
-            spot_upl: "0".to_string(),
-            spot_upl_ratio: "0".to_string(),
-            total_pnl: "0".to_string(),
-            total_pnl_ratio: "0".to_string(),
-        };
-
-        let account_id = AccountId::new("OKX-001");
-        let size_precision = 2;
-        let ts_init = UnixNanos::default();
-
-        let result = parse_spot_margin_position_from_balance(
-            &balance,
-            account_id,
-            InstrumentId::from_str(&format!("{}-USDT.OKX", balance.ccy.as_str())).unwrap(),
-            size_precision,
-            ts_init,
-        )
-        .unwrap();
-
-        assert!(result.is_none());
-    }
-
-    #[rstest]
-    fn test_parse_spot_margin_position_from_balance_liability_no_spot_in_use() {
-        let balance = OKXBalanceDetail {
-            ccy: Ustr::from("BTC"),
-            liab: "0.5".to_string(),
-            spot_in_use_amt: "0".to_string(),
-            cross_liab: "0.5".to_string(),
-            eq: "0".to_string(),
-            u_time: 1_704_067_200_000,
-            avail_bal: "0".to_string(),
-            avail_eq: "0".to_string(),
-            borrow_froz: "0".to_string(),
-            cash_bal: "0".to_string(),
-            dis_eq: "0".to_string(),
-            eq_usd: "0".to_string(),
-            smt_sync_eq: "0".to_string(),
-            spot_copy_trading_eq: "0".to_string(),
-            fixed_bal: "0".to_string(),
-            frozen_bal: "0".to_string(),
-            imr: "0".to_string(),
-            interest: "0".to_string(),
-            iso_eq: "0".to_string(),
-            iso_liab: "0".to_string(),
-            iso_upl: "0".to_string(),
-            max_loan: "0".to_string(),
-            mgn_ratio: "0".to_string(),
-            mmr: "0".to_string(),
-            notional_lever: "0".to_string(),
-            ord_frozen: "0".to_string(),
-            reward_bal: "0".to_string(),
-            cl_spot_in_use_amt: "0".to_string(),
-            max_spot_in_use_amt: "0".to_string(),
-            spot_iso_bal: "0".to_string(),
-            stgy_eq: "0".to_string(),
-            twap: "0".to_string(),
-            upl: "0".to_string(),
-            upl_liab: "0".to_string(),
-            spot_bal: "0".to_string(),
-            open_avg_px: "0".to_string(),
-            acc_avg_px: "0".to_string(),
-            spot_upl: "0".to_string(),
-            spot_upl_ratio: "0".to_string(),
-            total_pnl: "0".to_string(),
-            total_pnl_ratio: "0".to_string(),
-        };
-
-        let account_id = AccountId::new("OKX-001");
-        let size_precision = 8;
-        let ts_init = UnixNanos::default();
-
-        let result = parse_spot_margin_position_from_balance(
-            &balance,
-            account_id,
-            InstrumentId::from_str(&format!("{}-USDT.OKX", balance.ccy.as_str())).unwrap(),
-            size_precision,
-            ts_init,
-        )
-        .unwrap();
-
-        assert!(result.is_none());
-    }
-
-    #[rstest]
-    fn test_parse_spot_margin_position_from_balance_empty_strings() {
-        let balance = OKXBalanceDetail {
-            ccy: Ustr::from("USDT"),
-            liab: String::new(),
-            spot_in_use_amt: String::new(),
-            cross_liab: String::new(),
-            eq: "5000.25".to_string(),
-            u_time: 1_704_067_200_000,
-            avail_bal: "5000.25".to_string(),
-            avail_eq: "5000.25".to_string(),
-            borrow_froz: String::new(),
-            cash_bal: "5000.25".to_string(),
-            dis_eq: String::new(),
-            eq_usd: "5000.25".to_string(),
-            smt_sync_eq: String::new(),
-            spot_copy_trading_eq: String::new(),
-            fixed_bal: String::new(),
-            frozen_bal: String::new(),
-            imr: String::new(),
-            interest: String::new(),
-            iso_eq: String::new(),
-            iso_liab: String::new(),
-            iso_upl: String::new(),
-            max_loan: String::new(),
-            mgn_ratio: String::new(),
-            mmr: String::new(),
-            notional_lever: String::new(),
-            ord_frozen: String::new(),
-            reward_bal: String::new(),
-            cl_spot_in_use_amt: String::new(),
-            max_spot_in_use_amt: String::new(),
-            spot_iso_bal: String::new(),
-            stgy_eq: String::new(),
-            twap: String::new(),
-            upl: String::new(),
-            upl_liab: String::new(),
-            spot_bal: "5000.25".to_string(),
-            open_avg_px: String::new(),
-            acc_avg_px: String::new(),
-            spot_upl: String::new(),
-            spot_upl_ratio: String::new(),
-            total_pnl: String::new(),
-            total_pnl_ratio: String::new(),
-        };
-
-        let account_id = AccountId::new("OKX-001");
-        let size_precision = 2;
-        let ts_init = UnixNanos::default();
-
-        let result = parse_spot_margin_position_from_balance(
-            &balance,
-            account_id,
-            InstrumentId::from_str(&format!("{}-USDT.OKX", balance.ccy.as_str())).unwrap(),
-            size_precision,
-            ts_init,
-        )
-        .unwrap();
-
-        // Empty strings should be treated as zero, returning None (no margin position)
-        assert!(result.is_none());
-    }
-
-    #[rstest]
-    #[case::fok_maps_to_fok_tif(OKXOrderType::Fok, TimeInForce::Fok)]
-    #[case::ioc_maps_to_ioc_tif(OKXOrderType::Ioc, TimeInForce::Ioc)]
-    #[case::optimal_limit_ioc_maps_to_ioc_tif(OKXOrderType::OptimalLimitIoc, TimeInForce::Ioc)]
-    #[case::market_maps_to_gtc(OKXOrderType::Market, TimeInForce::Gtc)]
-    #[case::limit_maps_to_gtc(OKXOrderType::Limit, TimeInForce::Gtc)]
-    #[case::post_only_maps_to_gtc(OKXOrderType::PostOnly, TimeInForce::Gtc)]
-    #[case::trigger_maps_to_gtc(OKXOrderType::Trigger, TimeInForce::Gtc)]
-    fn test_okx_order_type_to_time_in_force(
+    #[case::fok(OKXOrderType::Fok, TimeInForce::Fok)]
+    #[case::ioc(OKXOrderType::Ioc, TimeInForce::Ioc)]
+    #[case::optimal_limit_ioc(OKXOrderType::OptimalLimitIoc, TimeInForce::Ioc)]
+    #[case::market(OKXOrderType::Market, TimeInForce::Gtc)]
+    #[case::limit(OKXOrderType::Limit, TimeInForce::Gtc)]
+    #[case::post_only(OKXOrderType::PostOnly, TimeInForce::Gtc)]
+    #[case::trigger(OKXOrderType::Trigger, TimeInForce::Gtc)]
+    fn test_parse_order_status_report_time_in_force(
         #[case] okx_ord_type: OKXOrderType,
-        #[case] expected_tif: TimeInForce,
+        #[case] expected: TimeInForce,
     ) {
-        let time_in_force = match okx_ord_type {
-            OKXOrderType::Fok | OKXOrderType::OpFok => TimeInForce::Fok,
-            OKXOrderType::Ioc | OKXOrderType::OptimalLimitIoc => TimeInForce::Ioc,
-            _ => TimeInForce::Gtc,
-        };
+        let response: OKXResponse<OKXOrderHistory> =
+            serde_json::from_str(&load_test_json("http_get_orders_history.json")).unwrap();
+        let mut order = response.data[0].clone();
+        order.ord_type = okx_ord_type;
+        order.px = "50000.0".to_string();
 
-        assert_eq!(
-            time_in_force, expected_tif,
-            "OKXOrderType::{okx_ord_type:?} should map to TimeInForce::{expected_tif:?}"
-        );
+        let report = parse_order_status_report(
+            &order,
+            AccountId::from("OKX-001"),
+            InstrumentId::from("BTC-USDT-SWAP.OKX"),
+            2,
+            8,
+            UnixNanos::default(),
+        )
+        .unwrap();
+
+        assert_eq!(report.time_in_force, expected);
     }
 
     #[rstest]
-    fn test_fok_order_type_serialization() {
-        let ord_type = OKXOrderType::Fok;
-        let json = serde_json::to_string(&ord_type).expect("serialize");
-        assert_eq!(json, "\"fok\"", "FOK should serialize to 'fok'");
-    }
-
-    #[rstest]
-    fn test_ioc_order_type_serialization() {
-        let ord_type = OKXOrderType::Ioc;
-        let json = serde_json::to_string(&ord_type).expect("serialize");
-        assert_eq!(json, "\"ioc\"", "IOC should serialize to 'ioc'");
-    }
-
-    #[rstest]
-    fn test_optimal_limit_ioc_serialization() {
-        let ord_type = OKXOrderType::OptimalLimitIoc;
-        let json = serde_json::to_string(&ord_type).expect("serialize");
-        assert_eq!(
-            json, "\"optimal_limit_ioc\"",
-            "OptimalLimitIoc should serialize to 'optimal_limit_ioc'"
-        );
-    }
-
-    #[rstest]
-    fn test_fok_order_type_deserialization() {
-        let json = "\"fok\"";
-        let ord_type: OKXOrderType = serde_json::from_str(json).expect("deserialize");
-        assert_eq!(ord_type, OKXOrderType::Fok);
-    }
-
-    #[rstest]
-    fn test_ioc_order_type_deserialization() {
-        let json = "\"ioc\"";
-        let ord_type: OKXOrderType = serde_json::from_str(json).expect("deserialize");
-        assert_eq!(ord_type, OKXOrderType::Ioc);
-    }
-
-    #[rstest]
-    fn test_optimal_limit_ioc_deserialization() {
-        let json = "\"optimal_limit_ioc\"";
-        let ord_type: OKXOrderType = serde_json::from_str(json).expect("deserialize");
-        assert_eq!(ord_type, OKXOrderType::OptimalLimitIoc);
-    }
-
-    #[rstest]
-    #[case(TimeInForce::Fok, OKXOrderType::Fok)]
-    #[case(TimeInForce::Ioc, OKXOrderType::Ioc)]
-    fn test_time_in_force_round_trip(
-        #[case] original_tif: TimeInForce,
-        #[case] expected_okx_type: OKXOrderType,
+    #[case::fok(OKXOrderType::Fok, "\"fok\"")]
+    #[case::ioc(OKXOrderType::Ioc, "\"ioc\"")]
+    #[case::optimal_limit_ioc(OKXOrderType::OptimalLimitIoc, "\"optimal_limit_ioc\"")]
+    fn test_okx_order_type_serde_round_trip(
+        #[case] ord_type: OKXOrderType,
+        #[case] expected_json: &str,
     ) {
-        let okx_ord_type = match original_tif {
-            TimeInForce::Fok => OKXOrderType::Fok,
-            TimeInForce::Ioc => OKXOrderType::Ioc,
-            TimeInForce::Gtc => OKXOrderType::Limit,
-            _ => OKXOrderType::Limit,
-        };
-        assert_eq!(okx_ord_type, expected_okx_type);
+        let serialized = serde_json::to_string(&ord_type).unwrap();
+        let deserialized: OKXOrderType = serde_json::from_str(&serialized).unwrap();
 
-        let parsed_tif = match okx_ord_type {
-            OKXOrderType::Fok | OKXOrderType::OpFok => TimeInForce::Fok,
-            OKXOrderType::Ioc | OKXOrderType::OptimalLimitIoc => TimeInForce::Ioc,
-            _ => TimeInForce::Gtc,
-        };
-        assert_eq!(parsed_tif, original_tif);
-    }
-
-    #[rstest]
-    #[case::limit_fok(
-        OrderType::Limit,
-        TimeInForce::Fok,
-        OKXOrderType::Fok,
-        "Limit + FOK should map to Fok"
-    )]
-    #[case::limit_ioc(
-        OrderType::Limit,
-        TimeInForce::Ioc,
-        OKXOrderType::Ioc,
-        "Limit + IOC should map to Ioc"
-    )]
-    #[case::market_ioc(
-        OrderType::Market,
-        TimeInForce::Ioc,
-        OKXOrderType::OptimalLimitIoc,
-        "Market + IOC should map to OptimalLimitIoc"
-    )]
-    #[case::limit_gtc(
-        OrderType::Limit,
-        TimeInForce::Gtc,
-        OKXOrderType::Limit,
-        "Limit + GTC should map to Limit"
-    )]
-    #[case::market_gtc(
-        OrderType::Market,
-        TimeInForce::Gtc,
-        OKXOrderType::Market,
-        "Market + GTC should map to Market"
-    )]
-    fn test_order_type_time_in_force_combinations(
-        #[case] order_type: OrderType,
-        #[case] tif: TimeInForce,
-        #[case] expected_okx_type: OKXOrderType,
-        #[case] description: &str,
-    ) {
-        let okx_ord_type = match (order_type, tif) {
-            (OrderType::Market, TimeInForce::Ioc) => OKXOrderType::OptimalLimitIoc,
-            (OrderType::Limit, TimeInForce::Fok) => OKXOrderType::Fok,
-            (OrderType::Limit, TimeInForce::Ioc) => OKXOrderType::Ioc,
-            _ => OKXOrderType::from(order_type),
-        };
-
-        assert_eq!(okx_ord_type, expected_okx_type, "{description}");
-    }
-
-    #[rstest]
-    fn test_market_fok_not_supported() {
-        let order_type = OrderType::Market;
-        let tif = TimeInForce::Fok;
-
-        let is_market_fok = matches!((order_type, tif), (OrderType::Market, TimeInForce::Fok));
-        assert!(
-            is_market_fok,
-            "Market + FOK combination should be identified for rejection"
-        );
+        assert_eq!(serialized, expected_json);
+        assert_eq!(deserialized, ord_type);
     }
 
     #[rstest]

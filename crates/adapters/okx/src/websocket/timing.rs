@@ -27,6 +27,7 @@ use super::{enums::OKXWsOperation, messages::OKXWsMessage};
 #[derive(Debug)]
 pub(crate) struct TimingEnvelope<T> {
     pub(crate) message: T,
+    pub(crate) received_at: nautilus_core::UnixNanos,
     pub(crate) timing: Option<ExecutionTiming>,
     pub(crate) epoch: Option<u64>,
 }
@@ -35,6 +36,7 @@ impl<T> From<T> for TimingEnvelope<T> {
     fn from(message: T) -> Self {
         Self {
             message,
+            received_at: nautilus_core::UnixNanos::default(),
             timing: None,
             epoch: None,
         }
@@ -50,10 +52,11 @@ impl<T> TimingEnvelope<T> {
     }
 }
 
-impl TimingEnvelope<OKXWsMessage> {
-    pub(crate) fn into_execution_message(self) -> OKXWsMessage {
-        record_message("adapter_dispatch", &self.message, self.timing, self.epoch);
-        self.message
+impl TimingEnvelope<super::messages::OKXWsInbound<OKXWsMessage>> {
+    pub(crate) fn into_execution_message(self) -> Option<OKXWsMessage> {
+        let message = self.message.into_standard()?;
+        record_message("adapter_dispatch", &message, self.timing, self.epoch);
+        Some(message)
     }
 }
 
@@ -63,6 +66,7 @@ pub(super) fn channel_timing_message_handler() -> (
 ) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let handler: EpochMessageHandler = Arc::new(move |epoch, msg: Message| {
+        let received_at = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
         let timing = ExecutionTiming::capture();
 
         match LegacyMessage::try_from(msg) {
@@ -74,6 +78,7 @@ pub(super) fn channel_timing_message_handler() -> (
                 if tx
                     .send(TimingEnvelope {
                         message: (epoch, message),
+                        received_at,
                         timing,
                         epoch: Some(epoch),
                     })
@@ -271,6 +276,7 @@ mod tests {
             AuthTracker::new(),
             false,
             SubscriptionState::new('|'),
+            Arc::default(),
             get_atomic_clock_realtime(),
         );
         let item = serde_json::json!({"clOrdId":"PRIVATE_CLIENT", "ordId":"PRIVATE_ORDER", "ts":"1597026383085", "sCode":"0", "sMsg":"PRIVATE_REASON"});
@@ -290,7 +296,7 @@ mod tests {
             if let Some(stamp) = ExecutionTiming::capture() {
                 stamp.record("ws_output_received", envelope.timing, envelope.epoch);
             }
-            let output = envelope.into_execution_message();
+            let output = envelope.into_execution_message().unwrap();
             let OKXWsMessage::OrderResponse { op, data, .. } = &output else {
                 panic!("Expected unchanged acknowledgement");
             };
@@ -310,7 +316,7 @@ mod tests {
         drop(handler);
         let failed = out_rx.recv().await.unwrap();
         assert!(failed.epoch.is_none());
-        assert!(matches!(failed.message,
+        assert!(matches!(failed.message.into_standard().unwrap(),
             OKXWsMessage::SendFailed { request_id, client_order_ids, error: super::super::error::OKXWsError::TransportSend(SendError::Closed), .. }
             if request_id == "PRIVATE_UNSENT_REQUEST"
                 && client_order_ids == vec![ClientOrderId::from("PRIVATE_UNSENT_CLIENT")]));

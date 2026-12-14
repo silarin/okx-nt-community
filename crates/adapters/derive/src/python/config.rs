@@ -17,7 +17,7 @@
 
 use nautilus_common::python::config_error_to_pyvalue_err;
 use nautilus_core::string::secret::SecretString;
-use nautilus_model::identifiers::AccountId;
+use nautilus_model::identifiers::{AccountId, InstrumentId};
 use nautilus_network::websocket::TransportBackend;
 use pyo3::{PyResult, pymethods};
 use rust_decimal::Decimal;
@@ -27,8 +27,8 @@ use crate::{
     config::{DeriveDataClientConfig, DeriveExecutionClientConfig},
 };
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeriveDataClientConfig {
     /// Configuration for the Derive data client.
     #[new]
@@ -46,6 +46,10 @@ impl DeriveDataClientConfig {
         transport_backend = None,
         book_snapshot_timeout_secs = None,
         book_stale_threshold_secs = None,
+        max_retries = None,
+        retry_delay_initial_ms = None,
+        retry_delay_max_ms = None,
+        ws_connect_timeout_secs = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -62,6 +66,10 @@ impl DeriveDataClientConfig {
         transport_backend: Option<TransportBackend>,
         book_snapshot_timeout_secs: Option<u64>,
         book_stale_threshold_secs: Option<u64>,
+        max_retries: Option<u32>,
+        retry_delay_initial_ms: Option<u64>,
+        retry_delay_max_ms: Option<u64>,
+        ws_connect_timeout_secs: Option<u64>,
     ) -> PyResult<Self> {
         let defaults = Self::default();
 
@@ -83,6 +91,12 @@ impl DeriveDataClientConfig {
             auto_load_missing_instruments: auto_load_missing_instruments
                 .unwrap_or(defaults.auto_load_missing_instruments),
             transport_backend: transport_backend.unwrap_or(defaults.transport_backend),
+            max_retries: max_retries.unwrap_or(defaults.max_retries),
+            retry_delay_initial_ms: retry_delay_initial_ms
+                .unwrap_or(defaults.retry_delay_initial_ms),
+            retry_delay_max_ms: retry_delay_max_ms.unwrap_or(defaults.retry_delay_max_ms),
+            ws_connect_timeout_secs: ws_connect_timeout_secs
+                .unwrap_or(defaults.ws_connect_timeout_secs),
         };
 
         config.validate().map_err(config_error_to_pyvalue_err)?;
@@ -113,8 +127,8 @@ impl DeriveDataClientConfig {
     }
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl DeriveExecutionClientConfig {
     /// Configuration for the Derive execution client.
     #[new]
@@ -142,6 +156,9 @@ impl DeriveExecutionClientConfig {
         max_per_instrument_matching_requests_per_second = None,
         transport_backend = None,
         cancel_on_disconnect = None,
+        load_ids = None,
+        ws_connect_timeout_secs = None,
+        cancel_on_disconnect_confirmation_timeout_secs = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn py_new(
@@ -168,10 +185,13 @@ impl DeriveExecutionClientConfig {
         max_per_instrument_matching_requests_per_second: Option<u32>,
         transport_backend: Option<TransportBackend>,
         cancel_on_disconnect: Option<bool>,
-    ) -> Self {
+        load_ids: Option<Vec<InstrumentId>>,
+        ws_connect_timeout_secs: Option<u64>,
+        cancel_on_disconnect_confirmation_timeout_secs: Option<u64>,
+    ) -> PyResult<Self> {
         let defaults = Self::default();
 
-        Self {
+        let config = Self {
             account_id: account_id.unwrap_or(defaults.account_id),
             wallet_address,
             session_key: session_key.map(SecretString::from),
@@ -197,7 +217,18 @@ impl DeriveExecutionClientConfig {
             max_matching_requests_per_second,
             max_per_instrument_matching_requests_per_second,
             cancel_on_disconnect: cancel_on_disconnect.unwrap_or(defaults.cancel_on_disconnect),
-        }
+            load_ids,
+            ws_connect_timeout_secs: ws_connect_timeout_secs
+                .unwrap_or(defaults.ws_connect_timeout_secs),
+            cancel_on_disconnect_confirmation_timeout_secs:
+                cancel_on_disconnect_confirmation_timeout_secs
+                    .unwrap_or(defaults.cancel_on_disconnect_confirmation_timeout_secs),
+        };
+
+        config
+            .validate_load_ids()
+            .map_err(config_error_to_pyvalue_err)?;
+        Ok(config)
     }
 
     #[getter]
@@ -232,6 +263,53 @@ mod tests {
     use super::*;
 
     #[rstest]
+    #[case::unset(None)]
+    #[case::empty(Some(vec![]))]
+    #[case::explicit(Some(vec![InstrumentId::from("ETH-PERP.DERIVE"), InstrumentId::from("BTC-PERP.DERIVE")]))]
+    fn test_python_load_ids(#[case] load_ids: Option<Vec<InstrumentId>>) {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("load_ids", load_ids.clone()).unwrap();
+            let config = py
+                .get_type::<DeriveExecutionClientConfig>()
+                .call((), Some(&kwargs))
+                .unwrap();
+            let getter = config
+                .getattr("load_ids")
+                .unwrap()
+                .extract::<Option<Vec<InstrumentId>>>()
+                .unwrap();
+            let rust_config = config
+                .extract::<PyRef<DeriveExecutionClientConfig>>()
+                .unwrap();
+            assert_eq!(getter, load_ids);
+            assert_eq!(rust_config.load_ids, load_ids);
+            assert_eq!(rust_config.max_fee_per_contract, None);
+        });
+    }
+
+    #[rstest]
+    #[case::duplicate(vec![InstrumentId::from("ETH-PERP.DERIVE"), InstrumentId::from("ETH-PERP.DERIVE")], "duplicate load_ids")]
+    #[case::other_venue(vec![InstrumentId::from("ETH-PERP.BINANCE")], "invalid load_ids: ETH-PERP.BINANCE is not a DERIVE instrument")]
+    fn test_python_load_ids_reject_invalid_selection(
+        #[case] ids: Vec<InstrumentId>,
+        #[case] expected: &str,
+    ) {
+        Python::initialize();
+        Python::attach(|py| {
+            let kwargs = PyDict::new(py);
+            kwargs.set_item("load_ids", ids).unwrap();
+            let error = py
+                .get_type::<DeriveExecutionClientConfig>()
+                .call((), Some(&kwargs))
+                .unwrap_err();
+            assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+            assert_eq!(error.value(py).str().unwrap().to_str().unwrap(), expected);
+        });
+    }
+
+    #[rstest]
     fn test_python_endpoint_overrides(
         #[values(false, true)] execution: bool,
         #[values(false, true)] overrides: bool,
@@ -258,6 +336,7 @@ mod tests {
                 kwargs
                     .set_item("session_key", "SESSION_KEY_SENTINEL")
                     .unwrap();
+
                 (
                     py.get_type::<DeriveExecutionClientConfig>(),
                     "DeriveExecutionClientConfig",

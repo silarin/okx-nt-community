@@ -10,7 +10,7 @@
 
 # %% [markdown]
 # ## Prerequisites
-# - Python 3.13-3.14
+# - Python 3.13-3.15
 # - [OKX NT Community built from source](installation.md#from-source).
 # - Run `make sync` and `make build-debug` in this fork's checkout, then use
 #   `python/.venv` for the tutorial. The sync includes NumPy and pandas.
@@ -161,6 +161,7 @@ class EMACrossTWAP(Strategy):
         self.fast_ema = ExponentialMovingAverage(config.fast_ema_period)
         self.slow_ema = ExponentialMovingAverage(config.slow_ema_period)
         self.exec_algorithm_id = ExecAlgorithmId("TWAP")
+
         self.exec_algorithm_params = {
             "horizon_secs": str(config.twap_horizon_secs),
             "interval_secs": str(config.twap_interval_secs),

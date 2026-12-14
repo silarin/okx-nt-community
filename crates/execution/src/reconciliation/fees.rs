@@ -171,6 +171,7 @@ pub fn evaluate_order_fee_evidence(
     let anchor = evidence
         .anchor_trade_id
         .and_then(|id| fills.iter().find(|fill| fill.trade_id == id));
+
     if evidence.anchor_trade_id.is_some() && anchor.is_none() {
         return if complete {
             FeeEvidenceState::Conflict
@@ -198,7 +199,7 @@ pub fn evaluate_order_fee_evidence(
     let mut mandatory = (
         Decimal::ZERO,
         vec![[Decimal::ZERO; 3]; constraints.len()],
-        0u8,
+        0_u8,
         false,
     );
     let mut tied = Vec::new();
@@ -862,7 +863,7 @@ mod tests {
         for index in 0..13 {
             fills.push(fill(
                 &format!("T{index}"),
-                &(1u64 << index).to_string(),
+                &(1_u64 << index).to_string(),
                 "0 USD",
                 10,
                 LiquiditySide::Taker,

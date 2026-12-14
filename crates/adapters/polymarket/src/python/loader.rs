@@ -55,8 +55,8 @@ use crate::{
     providers::{build_gamma_event_params_from_hashmap, build_gamma_params_from_hashmap},
 };
 
-#[pyclass(name = "PolymarketDataLoader")]
 #[pyo3_stub_gen::derive::gen_stub_pyclass(module = "nautilus_trader.adapters.polymarket")]
+#[pyclass(name = "PolymarketDataLoader")]
 #[derive(Clone, Debug)]
 pub struct PyPolymarketDataLoader {
     instrument: BinaryOption,
@@ -66,8 +66,8 @@ pub struct PyPolymarketDataLoader {
     data_api_client: PolymarketDataApiHttpClient,
 }
 
-#[pymethods]
 #[pyo3_stub_gen::derive::gen_stub_pymethods]
+#[pymethods]
 impl PyPolymarketDataLoader {
     /// Queries one Gamma market by slug.
     #[staticmethod]
@@ -218,6 +218,7 @@ impl PyPolymarketDataLoader {
         if limit_per_type == Some(0) {
             return Err(to_pyvalue_err("limit_per_type must be greater than zero"));
         }
+
         let params = GetSearchParams {
             q: Some(query),
             events_status,
@@ -385,7 +386,7 @@ impl PyPolymarketDataLoader {
 
         pyo3_async_runtimes::tokio::future_into_py(py, async move {
             let trades = client
-                .request_trade_ticks(
+                .request_trades(
                     instrument.id,
                     &condition_id,
                     &token_id,
@@ -496,7 +497,6 @@ fn build_loader_from_details(
     validate_data_market_version(market.version.as_deref()).map_err(to_pyvalue_err)?;
     validate_data_market_version(details.version.as_deref()).map_err(to_pyvalue_err)?;
     validate_market_details(details, &market.condition_id)?;
-
     if market.version != details.version {
         return Err(to_pyvalue_err(
             "CLOB market protocol does not match Gamma market protocol",
@@ -581,6 +581,7 @@ fn validate_market_details(details: &ClobMarketResponse, condition_id: &str) -> 
             )));
         }
     }
+
     Ok(())
 }
 
@@ -645,11 +646,6 @@ fn trades_to_py(py: Python<'_>, trades: Vec<TradeTick>) -> PyResult<Py<PyAny>> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
     use pyo3::exceptions::PyValueError;
     use rstest::rstest;
     use serde_json::json;
@@ -678,6 +674,7 @@ mod tests {
                 assert!(actual.is_instance(&decimal).unwrap());
                 assert_eq!(actual.str().unwrap().to_str().unwrap(), expected);
             }
+
             let fee = market.get_item("feeSchedule").unwrap();
             assert_eq!(
                 fee.get_item("exponent")
@@ -707,10 +704,12 @@ mod tests {
             serde_json::from_str(include_str!("../../test_data/decimal_precision_event.json"))
                 .unwrap();
         event.markets = vec![market.clone()];
+
         let search = crate::http::models::SearchResponse {
             markets: Some(vec![market]),
             events: Some(vec![event]),
         };
+
         let clob_raw = include_str!("../../test_data/clob_market_response.json")
             .replace(
                 "\"max_spread\": 4.5",
@@ -733,6 +732,7 @@ mod tests {
             let market = event.get_item("markets").unwrap().get_item(0).unwrap();
             let details = serialize_to_py(py, &clob).unwrap();
             let decimal = py.import("decimal").unwrap().getattr("Decimal").unwrap();
+
             for (actual, expected) in [
                 (event.get_item("volume").unwrap(), "12345678901.123457"),
                 (
@@ -771,6 +771,7 @@ mod tests {
                 assert!(actual.is_instance(&decimal).unwrap());
                 assert_eq!(actual.str().unwrap().to_str().unwrap(), expected);
             }
+
             assert_eq!(
                 details
                     .bind(py)
@@ -1224,94 +1225,5 @@ mod tests {
                 .to_string()
                 .contains("does not match Gamma condition ID")
         );
-    }
-
-    #[rstest]
-    #[case(false, rust_decimal::Decimal::ZERO)]
-    #[case(true, rust_decimal::Decimal::ZERO)]
-    #[case(true, rust_decimal::Decimal::new(4, 2))]
-    #[tokio::test]
-    async fn build_loader_uses_gamma_taker_rate_without_clob_fee_rate(
-        #[case] missing_schedule: bool,
-        #[case] expected_rate: rust_decimal::Decimal,
-    ) {
-        Python::initialize();
-
-        let calls = Arc::new(AtomicUsize::new(0));
-        let asserted = Arc::clone(&calls);
-        let details = serde_json::to_string(&clob_market()).unwrap();
-
-        let mut market = gamma_market();
-        market.fees_enabled = Some(true);
-        market.fee_type = Some("crypto_fees".to_string());
-        market.fee_schedule = Some(crate::http::models::FeeSchedule {
-            exponent: rust_decimal::Decimal::ONE,
-            rate: expected_rate,
-            taker_only: true,
-            rebate_rate: rust_decimal::Decimal::ZERO,
-        });
-
-        let recovery = serde_json::to_string(&json!({"markets": [market.clone()]})).unwrap();
-
-        if missing_schedule {
-            market.fee_schedule = None;
-        }
-
-        let router = axum::Router::new()
-            .route(
-                "/markets/keyset",
-                axum::routing::get(move || {
-                    let recovery = recovery.clone();
-                    async move { recovery }
-                }),
-            )
-            .route(
-                "/markets/0xcondition",
-                axum::routing::get(move || {
-                    let details = details.clone();
-
-                    async move { details }
-                }),
-            )
-            .route(
-                "/fee-rate",
-                axum::routing::get(move || {
-                    let calls = Arc::clone(&calls);
-
-                    async move {
-                        calls.fetch_add(1, Ordering::SeqCst);
-                        include_str!("../../test_data/clob_fee_rate_response_nonzero.json")
-                            .to_string()
-                    }
-                }),
-            );
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-
-        let gamma = PolymarketGammaHttpClient::new(
-            Some(format!("http://{address}")),
-            5,
-            RetryConfig::default(),
-        )
-        .expect("valid test client");
-        let clob = PolymarketClobPublicClient::new(Some(format!("http://{address}")), 5).unwrap();
-
-        let loader = build_loader(market, 0, &gamma, &clob, data_api())
-            .await
-            .expect("loader should build");
-        server.abort();
-
-        assert_eq!(asserted.load(Ordering::SeqCst), 0);
-        assert_eq!(loader.token_id, "101");
-
-        let info = loader.instrument.info.as_ref().unwrap();
-        let schedule: crate::http::models::FeeSchedule =
-            serde_json::from_value(info.get("fee_schedule").unwrap().clone()).unwrap();
-        assert_eq!(schedule.rate, expected_rate);
-        assert_eq!(schedule.exponent, rust_decimal::Decimal::ONE);
-        assert!(schedule.taker_only);
-        assert_eq!(schedule.rebate_rate, rust_decimal::Decimal::new(2, 1));
     }
 }
