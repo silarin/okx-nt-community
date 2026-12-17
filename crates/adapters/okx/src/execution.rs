@@ -108,7 +108,8 @@ use crate::{
     http::{
         client::{
             AlgoOrderReportSweep, ChaseOrderLink, FillHistory, OKXActiveOrderReportError,
-            OKXHttpClient, OKXUnresolvedChaseOrderError, OrderQueryReport, ReportInstrumentScope,
+            OKXHttpClient, OKXUnresolvedChaseOrderError, OpenSweepIdentities, OrderQueryReport,
+            ReportInstrumentScope,
         },
         error::{ConflictingFillEvidence, IncompleteOrderFill},
         models::{OKXAmendAlgoOrderRequest, OKXCancelAlgoOrderRequest, OKXPlaceAlgoOrderRequest},
@@ -354,6 +355,52 @@ impl OKXExecutionClient {
         }
     }
 
+    fn open_order_ids(&self, cmd: &GenerateOrderStatusReports) -> Option<OpenSweepIdentities> {
+        if !cmd.open_only {
+            return None;
+        }
+
+        // Take the snapshot before dispatch so workers never borrow the live cache
+        let cache = self.core.cache();
+        let account = Some(&self.core.account_id);
+        let instrument = cmd.instrument_id.as_ref();
+        let mut ids = OpenSweepIdentities::default();
+
+        ids.venue.extend(
+            cache
+                .iter_runtime_venue_order_ids(self.core.account_id, cmd.instrument_id)
+                .map(|(instrument, id)| (instrument.symbol.inner(), id)),
+        );
+
+        for client_id in cache.iter_client_order_ids_inflight(None, instrument, None, account) {
+            let Some(order) = cache.order_ref(&client_id) else {
+                continue;
+            };
+
+            if !self.is_conditional_order(order.order_type()) {
+                continue;
+            }
+
+            let symbol = order.instrument_id().symbol.inner();
+
+            // The adapter can receive an acknowledgement before cache acceptance
+            if let Some(binding) = self.ws_dispatch_state.order_binding(client_id) {
+                ids.venue.insert((symbol, binding.parent));
+                ids.venue.extend(binding.chase.map(|id| (symbol, id)));
+                ids.venue.extend(binding.child.map(|id| (symbol, id)));
+            } else if order.venue_order_id().is_none() && cache.venue_order_id(&client_id).is_none()
+            {
+                let kind = OpenSweepIdentities::trigger_type(order.order_type());
+                ids.unbound.insert(
+                    (symbol, client_id, order.order_side(), kind),
+                    order.ts_submitted().unwrap_or(order.ts_init()),
+                );
+            }
+        }
+
+        Some(ids)
+    }
+
     fn instrument_types(&self) -> Vec<OKXInstrumentType> {
         OKXReportClient::instrument_types(&self.config.instrument_types)
     }
@@ -378,7 +425,7 @@ impl OKXExecutionClient {
         let mut client = self.report_client();
         client.evidence_emitter = require_complete_active_coverage.then(|| self.emitter.clone());
         let sweep = client
-            .collect_order_status_reports(cmd, max_history_pages)
+            .collect_order_status_reports(cmd, max_history_pages, self.open_order_ids(cmd))
             .await?;
         let context = self.report_context();
         context.register(sweep.reports.iter().map(|report| report.instrument_id));
@@ -1775,7 +1822,7 @@ impl OKXExecutionClient {
             GeneratePositionStatusReports::new(UUID4::new(), ts_now, None, None, None, None, None);
         let client = self.report_client();
         let (orders, (positions, _)) = tokio::try_join!(
-            client.collect_order_status_reports(&orders, Some(0)),
+            client.collect_order_status_reports(&orders, Some(0), self.open_order_ids(&orders)),
             client.collect_position_status_reports(&positions),
         )?;
         // Connect holds the execution-engine borrow, so only adapter caches can be updated here
@@ -2422,10 +2469,11 @@ impl ExecutionClient for OKXExecutionClient {
         let core = self.core.clone();
         let command = cmd.clone();
         let collection_command = command.clone();
+        let open_ids = self.open_order_ids(cmd);
         Some(ExecutionReportTask::new(
             async move {
                 let mut sweep = client
-                    .collect_order_status_reports(&collection_command, None)
+                    .collect_order_status_reports(&collection_command, None, open_ids)
                     .await?;
                 sweep.regular_by_venue_order_id = AHashMap::new();
                 sweep.ambiguous_triggered_child_ids = AHashSet::new();
@@ -3756,6 +3804,7 @@ impl OKXExecutionClient {
                 regular_by_venue_order_id,
                 &mut fallback_parents,
                 fill_queries,
+                None,
             )
             .await?;
         retain_external_regular_order_fallbacks(&self.core, reports, &fallback_parents);
@@ -4069,6 +4118,7 @@ impl OKXReportClient {
         &self,
         cmd: &GenerateOrderStatusReports,
         max_history_pages: Option<u32>,
+        mut open_ids: Option<OpenSweepIdentities>,
     ) -> anyhow::Result<OrderReportSweep> {
         let instrument_types = Self::instrument_types(&self.instrument_types);
         let routing_types = order_routing_instrument_types(&instrument_types);
@@ -4151,6 +4201,7 @@ impl OKXReportClient {
                         max_history_pages,
                         Some(&observe_order),
                         Some(&sweep),
+                        open_ids.as_mut(),
                     )
                     .await?;
                 Some(algo)
@@ -4214,6 +4265,7 @@ impl OKXReportClient {
                             max_history_pages,
                             Some(&observe_order),
                             Some(&sweep),
+                            open_ids.as_mut(),
                         )
                         .await?;
                     Some(algo)
@@ -4328,6 +4380,7 @@ impl OKXReportClient {
                     &regular_by_venue_order_id,
                     &mut fallback_parents,
                     &mut fill_queries,
+                    open_ids.as_ref(),
                 )
                 .await?;
         }
@@ -4543,6 +4596,7 @@ impl OKXReportClient {
         regular_by_venue_order_id: &AHashMap<VenueOrderId, OrderStatusReport>,
         fallback_parents: &mut AHashMap<usize, OrderStatusReport>,
         fill_queries: &mut AHashMap<VenueOrderId, OrderQueryReport>,
+        open_ids: Option<&OpenSweepIdentities>,
     ) -> anyhow::Result<bool> {
         let mut recovered = Vec::with_capacity(reports.len());
         let recovery_candidate_count = reports
@@ -4595,10 +4649,11 @@ impl OKXReportClient {
                 continue;
             }
             request_count += 1;
+            let discovery_only = open_ids.is_some_and(|ids| !ids.contains(&parent_report));
 
             match self
                 .http_client
-                .request_order_status_report_with_type(
+                .request_regular_order_detail(
                     self.account_id,
                     parent_report.instrument_id,
                     None,
@@ -4607,6 +4662,8 @@ impl OKXReportClient {
                         self.incomplete_emitter
                             .send_execution_report(report.clone());
                     }),
+                    None,
+                    discovery_only,
                 )
                 .await
             {
@@ -4624,6 +4681,10 @@ impl OKXReportClient {
                         || child_report.order_side != parent_report.order_side
                         || child_report.venue_position_id != parent_report.venue_position_id
                     {
+                        anyhow::ensure!(
+                            !discovery_only || !child_report.order_status.is_closed(),
+                            "Historical OKX child does not match its trigger parent"
+                        );
                         self.incomplete_emitter.send_execution_report(
                             ExecutionReport::OrderFillConflict(Box::new(parent_report.clone())),
                         );
@@ -10128,6 +10189,102 @@ mod tests {
     }
 
     #[rstest]
+    #[case::acknowledged("7003", true)]
+    #[case::unrelated("7006", false)]
+    fn test_open_sweep_prefers_acknowledged_trigger_identity(
+        #[case] parent: &str,
+        #[case] owned: bool,
+    ) {
+        let (client, cache) = build_test_exec_client_with_cache();
+        let instrument_id = swap_instrument().id();
+        let client_id = ClientOrderId::from("ACKTRIGGER");
+        let mut order = OrderTestBuilder::new(OrderType::MarketIfTouched)
+            .instrument_id(instrument_id)
+            .client_order_id(client_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1"))
+            .trigger_price(Price::from("96010.0"))
+            .build();
+        order
+            .apply(TestOrderEventStubs::submitted(
+                &order,
+                client.core.account_id,
+            ))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(*OKX_CLIENT_ID), false)
+            .unwrap();
+        client
+            .ws_dispatch_state
+            .bind_order(client_id, VenueOrderId::from("7003"));
+        let cmd = GenerateOrderStatusReportsBuilder::default()
+            .ts_init(UnixNanos::default())
+            .open_only(true)
+            .build()
+            .unwrap();
+        let ids = client.open_order_ids(&cmd).unwrap();
+        let report = OrderStatusReport::new(
+            client.core.account_id,
+            instrument_id,
+            Some(client_id),
+            VenueOrderId::from(parent),
+            Some(OrderSide::Buy),
+            OrderType::StopMarket,
+            TimeInForce::Gtc,
+            OrderStatus::Triggered,
+            Quantity::from("1"),
+            Quantity::from("0"),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            None,
+        );
+        assert_eq!(ids.contains(&report), owned);
+        assert!(ids.unbound.is_empty());
+    }
+
+    #[rstest]
+    fn test_chase_link_enrichment_preserves_exclusive_ownership() {
+        let mut owners = AHashMap::new();
+        let id = ClientOrderId::from("CHASE");
+        let parent = ChaseOrderLink {
+            instrument_id: swap_instrument().id(),
+            product: OKXInstrumentType::Swap,
+            parent: VenueOrderId::from("1"),
+            chase: None,
+            regular: None,
+            wire_client_id: None,
+        };
+        let child = ChaseOrderLink {
+            chase: Some(VenueOrderId::from("2")),
+            regular: Some(VenueOrderId::from("3")),
+            ..parent
+        };
+        parent.register(&mut owners, id).unwrap();
+        child.register(&mut owners, id).unwrap();
+        child.register(&mut owners, id).unwrap();
+        let conflict = ChaseOrderLink {
+            regular: Some(VenueOrderId::from("4")),
+            ..child
+        };
+        assert!(conflict.register(&mut owners, id).is_err());
+        let other = ClientOrderId::from("OTHER");
+        let other_parent = ChaseOrderLink {
+            parent: VenueOrderId::from("5"),
+            ..parent
+        };
+        other_parent.register(&mut owners, other).unwrap();
+        let shared = ChaseOrderLink {
+            parent: other_parent.parent,
+            ..child
+        };
+        assert!(shared.register(&mut owners, other).is_err());
+        assert_eq!(owners[&id], child);
+        assert_eq!(owners[&other], other_parent);
+    }
+
+    #[rstest]
     #[case::ambiguous_child(
         Some("filled"),
         "filled",
@@ -10143,6 +10300,7 @@ mod tests {
         None
     )]
     #[case::filled_child(Some("filled"), "filled", OrderStatus::Filled, "7005", None)]
+    #[case::effective_chase(Some("filled"), "effective", OrderStatus::Filled, "7005", None)]
     #[case::resting_post_only(Some("live"), "live", OrderStatus::Accepted, "7005", None)]
     #[case::canceled_post_only(Some("canceled"), "canceled", OrderStatus::Canceled, "7005", None)]
     #[case::canceled_before_regular_order(None, "canceled", OrderStatus::Canceled, "7004", None)]
@@ -10208,6 +10366,11 @@ mod tests {
         chase["ordType"] = Value::from("chase");
         chase["state"] = Value::from(chase_state);
         chase["ordIdList"] = serde_json::json!([]);
+
+        if chase_state == "effective" {
+            chase["ordIdList"] = serde_json::json!(["7005"]);
+        }
+
         if matches!(fault, Some("newer_terminal" | "failed_refresh")) {
             chase["uTime"] = Value::from("1746947318000");
         }
@@ -10258,6 +10421,12 @@ mod tests {
         }
         let parent = parent.clone();
         let parent_history = parent.clone();
+        let parent_pending = (lookup == "task" && chase_state == "effective").then(|| {
+            let mut pending = parent.clone();
+            pending["state"] = Value::from("live");
+            pending["subAlgoIdList"] = serde_json::json!([]);
+            pending
+        });
         let empty = || async { Json(serde_json::json!({"code":"0", "msg":"", "data":[]})) };
         let (queries, mut received) = tokio::sync::mpsc::unbounded_channel();
         let algo_queries = queries.clone();
@@ -10315,7 +10484,15 @@ mod tests {
                     async { Json(response) }
                 }),
             )
-            .route("/api/v5/trade/orders-algo-pending", get(empty))
+            .route(
+                "/api/v5/trade/orders-algo-pending",
+                get(move |Query(params): Query<AHashMap<String, String>>| {
+                    let rows = parent_pending.as_ref().filter(|_| {
+                        params.get("ordType").is_some_and(|kind| kind == "trigger")
+                    }).into_iter().cloned().collect::<Vec<_>>();
+                    async move { Json(serde_json::json!({"code":"0", "msg":"", "data":rows})) }
+                }),
+            )
             .route(
                 "/api/v5/trade/orders-algo-history",
                 get(move |Query(params): Query<AHashMap<String, String>>| {
@@ -10433,6 +10610,44 @@ mod tests {
             fault,
             Some("missing_chase" | "malformed_parent" | "failed_refresh")
         );
+
+        if matches!(lookup, "direct" | "task") && chase_state == "effective" {
+            let open = GenerateOrderStatusReportsBuilder::default()
+                .ts_init(UnixNanos::default())
+                .open_only(true)
+                .instrument_id(Some(instrument_id))
+                .build()
+                .unwrap();
+            if lookup == "task" {
+                let task = client.generate_order_status_reports_task(&open).unwrap();
+                task.collection.await;
+                assert!((task.finish)().unwrap().is_empty());
+                assert!(
+                    std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                        event,
+                        ExecutionEvent::Report(CommonExecutionReport::IncompleteFill(fill))
+                            if fill.client_order_id == Some(client_order_id)
+                    ))
+                );
+            } else {
+                let sweep = client
+                    .collect_order_status_reports(&open, false, None)
+                    .await
+                    .unwrap();
+                assert!(sweep.complete);
+                assert!(sweep.reports.is_empty());
+                assert!(events.try_recv().is_err());
+            }
+
+            assert_eq!(
+                received.try_recv().unwrap(),
+                ("algoId", Some("7004".to_string()))
+            );
+            assert_eq!(
+                received.try_recv().unwrap(),
+                ("ordId", Some("7005".to_string()))
+            );
+        }
 
         if executed && matches!(lookup, "query" | "bulk") {
             let venue = VenueOrderId::from("7005");
