@@ -986,6 +986,41 @@ impl OrderQueryReport {
     }
 }
 
+/// Scoped to one account and one open-order request, including worker collection.
+#[derive(Default)]
+pub(crate) struct OpenSweepIdentities {
+    pub venue: AHashSet<(Ustr, VenueOrderId)>,
+    pub unbound: AHashMap<(Ustr, ClientOrderId, OrderSide, OrderType), UnixNanos>,
+}
+
+impl OpenSweepIdentities {
+    // OKX reports touched trigger orders as stops with the same child order type
+    pub(crate) fn trigger_type(order_type: OrderType) -> OrderType {
+        match order_type {
+            OrderType::LimitIfTouched => OrderType::StopLimit,
+            OrderType::MarketIfTouched => OrderType::StopMarket,
+            other => other,
+        }
+    }
+
+    pub(crate) fn contains(&self, report: &OrderStatusReport) -> bool {
+        let symbol = report.instrument_id.symbol.inner();
+        self.venue.contains(&(symbol, report.venue_order_id))
+            || report
+                .parent_venue_order_id
+                .is_some_and(|id| self.venue.contains(&(symbol, id)))
+            || report
+                .client_order_id
+                .zip(report.order_side)
+                .and_then(|(id, side)| {
+                    self.unbound
+                        .get(&(symbol, id, side, Self::trigger_type(report.order_type)))
+                })
+                // OKX timestamps are in milliseconds and client IDs can be reused
+                .is_some_and(|submitted| report.ts_accepted.as_millis() >= submitted.as_millis())
+    }
+}
+
 pub(crate) struct RegularOrderReportSweep {
     pub reports: Vec<OrderStatusReport>,
     pub complete: bool,
@@ -1034,10 +1069,18 @@ impl ChaseOrderLink {
         for (id, previous) in owners.iter() {
             if *id == client_id {
                 anyhow::ensure!(
-                    previous == &self,
+                    previous.parent == self.parent
+                        && previous.instrument_id == self.instrument_id
+                        && previous.product == self.product
+                        && previous.chase.is_none_or(|id| self.chase == Some(id))
+                        && previous.regular.is_none_or(|id| self.regular == Some(id))
+                        && previous
+                            .wire_client_id
+                            .is_none_or(|id| self.wire_client_id == Some(id)),
                     "Conflicting OKX chase links for the same client order"
                 );
-                return Ok(());
+                // A pending parent can acquire a chase and child before the history read
+                continue;
             }
             let previous_ids = [Some(previous.parent), previous.chase, previous.regular];
             anyhow::ensure!(
@@ -5499,11 +5542,13 @@ impl OKXHttpClient {
             venue_order_id,
             observe_order,
             None,
+            false,
         )
         .await
     }
 
-    async fn request_regular_order_detail(
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) async fn request_regular_order_detail(
         &self,
         account_id: AccountId,
         instrument_id: InstrumentId,
@@ -5511,6 +5556,7 @@ impl OKXHttpClient {
         venue_order_id: Option<VenueOrderId>,
         observe_order: Option<&(dyn Fn(&ExecutionReport) + Sync)>,
         chase: Option<(&OrderStatusReport, VenueOrderId, OKXInstrumentType)>,
+        discovery_only: bool,
     ) -> anyhow::Result<Option<OrderQueryReport>> {
         let instrument = self.instrument_from_cache(instrument_id.symbol.inner())?;
         let mut params_builder = GetOrderParamsBuilder::default();
@@ -5592,6 +5638,12 @@ impl OKXHttpClient {
             order
         };
 
+        // Effective algo history can lead to a child that closed long before this sweep.
+        // Its detail resolves the parent's status without creating live execution evidence.
+        let historical =
+            discovery_only && OrderStatus::try_from(order.state).is_ok_and(|s| s.is_closed());
+        let observe_order = observe_order.filter(|_| !historical);
+
         if let Some(observe) = observe_order
             && let Some(fee) =
                 parse_rest_order_fee_evidence(order, account_id, instrument.id(), ts_init)
@@ -5608,6 +5660,10 @@ impl OKXHttpClient {
             ts_init,
         )
         .map_err(|e| {
+            if historical {
+                return e;
+            }
+
             let e = e.context(IncompleteOrderFill(parse_incomplete_order_fill(
                 order,
                 account_id,
@@ -8030,6 +8086,7 @@ impl OKXHttpClient {
                 None,
                 None,
                 None,
+                None,
             )
             .await?
             .reports)
@@ -8057,6 +8114,7 @@ impl OKXHttpClient {
             None,
             observe_child,
             None,
+            None,
         )
         .await
     }
@@ -8077,11 +8135,22 @@ impl OKXHttpClient {
         max_history_pages: Option<u32>,
         observe_order: Option<&(dyn Fn(&ExecutionReport) + Sync)>,
         regular_orders: Option<&RegularOrderReportSweep>,
+        mut open_ids: Option<&mut OpenSweepIdentities>,
     ) -> anyhow::Result<AlgoOrderReportSweep> {
         let mut instruments_cache: AHashMap<Ustr, InstrumentAny> = AHashMap::new();
         let mut ambiguous_triggered_child_ids = AHashSet::new();
         let mut chase_orders = AHashMap::new();
         let mut remaining_chase_recoveries = MAX_CHASE_DETAIL_LOOKUPS;
+
+        if let (Some(ids), Some(sweep)) = (&mut open_ids, regular_orders) {
+            ids.venue.extend(
+                sweep
+                    .reports
+                    .iter()
+                    .map(|r| (r.instrument_id.symbol.inner(), r.venue_order_id)),
+            );
+        }
+
         let has_specific_lookup = algo_id.is_some() || algo_client_order_id.is_some();
         let start_ns = start.map(UnixNanos::from);
         let end_ns = end.map(UnixNanos::from);
@@ -8152,6 +8221,7 @@ impl OKXHttpClient {
                     &mut remaining_chase_recoveries,
                     regular_orders,
                     observe_order,
+                    open_ids,
                 )
                 .await?;
 
@@ -8265,6 +8335,7 @@ impl OKXHttpClient {
                         &mut remaining_chase_recoveries,
                         regular_orders,
                         observe_order,
+                        open_ids.as_deref_mut(),
                     )
                     .await
                 {
@@ -8342,6 +8413,7 @@ impl OKXHttpClient {
                         &mut remaining_chase_recoveries,
                         regular_orders,
                         observe_order,
+                        open_ids.as_deref_mut(),
                     )
                     .await?;
 
@@ -8464,6 +8536,7 @@ impl OKXHttpClient {
         remaining_chase_recoveries: &mut usize,
         regular_orders: Option<&RegularOrderReportSweep>,
         observe_order: Option<&(dyn Fn(&ExecutionReport) + Sync)>,
+        mut open_ids: Option<&mut OpenSweepIdentities>,
     ) -> anyhow::Result<bool> {
         let mut complete = true;
 
@@ -8524,8 +8597,26 @@ impl OKXHttpClient {
                 }
             };
 
+            // An effective row can replace a pending parent before child recovery
+            if (from_pending_source || active)
+                && let Some(ids) = open_ids.as_deref_mut()
+            {
+                ids.venue
+                    .insert((order.inst_id, VenueOrderId::new_checked(&order.algo_id)?));
+
+                if let Some((id, side)) = report.client_order_id.zip(report.order_side) {
+                    ids.unbound.remove(&(
+                        order.inst_id,
+                        id,
+                        side,
+                        OpenSweepIdentities::trigger_type(report.order_type),
+                    ));
+                }
+            }
+
             if regular_orders.is_some()
                 && report.filled_qty.is_positive()
+                && open_ids.as_ref().is_none_or(|ids| ids.contains(&report))
                 && let Some(observe) = observe_order
             {
                 observe(&ExecutionReport::OrderQueryWithFills(
@@ -8542,6 +8633,7 @@ impl OKXHttpClient {
                     remaining_chase_recoveries,
                     regular_orders,
                     observe_order,
+                    open_ids.as_deref(),
                 )
                 .await?;
             anyhow::ensure!(
@@ -8576,6 +8668,7 @@ impl OKXHttpClient {
         remaining_chase_recoveries: &mut usize,
         regular_orders: Option<&RegularOrderReportSweep>,
         observe_order: Option<&(dyn Fn(&ExecutionReport) + Sync)>,
+        open_ids: Option<&OpenSweepIdentities>,
     ) -> anyhow::Result<bool> {
         if order.advance_ord_type == Some(OKXAdvanceOrderType::Chase)
             && let Some(client_order_id) = report.client_order_id
@@ -8586,6 +8679,7 @@ impl OKXHttpClient {
                 remaining_chase_recoveries,
                 regular_orders,
                 observe_order,
+                open_ids,
             ))
             .await
             {
@@ -8627,6 +8721,7 @@ impl OKXHttpClient {
         remaining: &mut usize,
         regular_orders: Option<&RegularOrderReportSweep>,
         observe_order: Option<&(dyn Fn(&ExecutionReport) + Sync)>,
+        open_ids: Option<&OpenSweepIdentities>,
     ) -> anyhow::Result<ChaseOrderLink> {
         let mut link = ChaseOrderLink {
             instrument_id: report.instrument_id,
@@ -8736,6 +8831,13 @@ impl OKXHttpClient {
                             Some(venue_order_id),
                             observe_order,
                             Some((report, chase_id, parent.inst_type)),
+                            open_ids.is_some_and(|ids| {
+                                !ids.contains(report)
+                                    && !ids.venue.contains(&(parent.inst_id, chase_id))
+                                    && !ids.venue.contains(&(parent.inst_id, venue_order_id))
+                                    && !is_open_okx_algo(chase.state)
+                                    && chase.state != OKXAlgoOrderStatus::Unknown
+                            }),
                         )
                         .await?
                         .context("OKX chase regular order details are missing")?;

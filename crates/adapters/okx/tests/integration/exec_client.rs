@@ -76,7 +76,8 @@ use nautilus_model::{
     events::{
         AccountState, OrderEventAny, OrderInitialized,
         order::spec::{
-            OrderPendingCancelSpec, OrderPendingUpdateSpec, OrderTriggeredSpec, OrderUpdatedSpec,
+            OrderPendingCancelSpec, OrderPendingUpdateSpec, OrderSubmittedSpec, OrderTriggeredSpec,
+            OrderUpdatedSpec,
         },
     },
     identifiers::{
@@ -3210,6 +3211,7 @@ async fn start_exec_session_failure_server() -> (SocketAddr, Arc<WsTeardownState
 )]
 struct ReportRouteState {
     include_regular_orders: bool,
+    pending_trigger: bool,
     regular_child_response: Option<serde_json::Value>,
     regular_pending_response: Option<serde_json::Value>,
     balance_response: Option<serde_json::Value>,
@@ -3371,7 +3373,26 @@ fn create_exec_report_test_router(state: Arc<ReportRouteState>) -> Router {
             get(move |Query(params): Query<HashMap<String, String>>| {
                 let state = Arc::clone(&algo_pending_state);
                 async move {
+                    let pending = state.pending_trigger
+                        && params.get("instType").is_some_and(|v| v == "SPOT")
+                        && params.get("ordType").is_some_and(|v| v == "trigger");
                     state.algo_order_pending_queries.lock().await.push(params);
+
+                    if pending {
+                        let mut response = load_test_data("http_get_orders_algo_history.json");
+                        let order = &mut response["data"][0];
+                        order["algoId"] = json!(MARGIN_SPOT_PARENT_VENUE_ORDER_ID);
+                        order["algoClOrdId"] = json!(MARGIN_SPOT_PARENT_CLIENT_ORDER_ID);
+                        order["instId"] = json!("ETH-USDT");
+                        order["instType"] = json!("SPOT");
+                        order["state"] = json!("live");
+                        order["ordId"] = json!("");
+                        order["side"] = json!("buy");
+                        order["posSide"] = json!("net");
+                        order["sz"] = json!("0.003");
+                        return Json(response).into_response();
+                    }
+
                     Json(json!({"code": "0", "msg": "", "data": []})).into_response()
                 }
             }),
@@ -4678,6 +4699,189 @@ async fn test_generate_order_status_reports_honors_open_only(
 }
 
 #[rstest]
+#[case::parent_pending("pending", true)]
+#[case::parent_accepted("accepted", true)]
+#[case::child_triggered("triggered", true)]
+#[case::late_fill("canceled", true)]
+#[case::purged("purged", true)]
+#[case::cancel_before_accept("cancel-first", true)]
+#[case::reused_client_id("different-parent", false)]
+#[case::regular_inflight("regular", false)]
+#[case::algo_inflight("submitted", true)]
+#[case::touched_inflight("touched", true)]
+#[case::conflict("conflict", false)]
+#[case::owned_conflict("owned-conflict", true)]
+#[case::old_algo("later-submission", false)]
+#[tokio::test]
+async fn test_open_order_reports_preserve_current_child_evidence(
+    #[case] source: &str,
+    #[case] expect_evidence: bool,
+    #[values(true, false)] worker: bool,
+) {
+    let mut response = load_test_data("ws_orders_algo_child_filled_empty_cl_ord_id.json");
+    response["code"] = json!("0");
+    response["msg"] = json!("");
+
+    if matches!(source, "conflict" | "owned-conflict") {
+        response["data"][0]["algoId"] = json!("wrong-parent");
+    }
+
+    let state = Arc::new(ReportRouteState {
+        pending_trigger: source == "pending",
+        regular_child_response: Some(response),
+        ..Default::default()
+    });
+    let addr = start_exec_report_test_server(state).await;
+    let (mut client, mut rx, cache) =
+        create_test_execution_client_configured(&format!("http://{addr}"), |config| {
+            config.instrument_types = vec![OKXInstrumentType::Spot];
+        });
+    client.start().unwrap();
+    client.on_instrument(make_margin_spot_report_instrument());
+
+    let instrument_id = InstrumentId::from("ETH-USDT.OKX");
+    let client_order_id = ClientOrderId::from(MARGIN_SPOT_PARENT_CLIENT_ORDER_ID);
+    let account_id = AccountId::from("OKX-001");
+
+    if !matches!(source, "pending" | "conflict") {
+        let mut order = if source == "regular" {
+            build_test_limit_order(instrument_id, client_order_id)
+        } else {
+            let kind = if source == "touched" {
+                OrderType::LimitIfTouched
+            } else {
+                OrderType::StopLimit
+            };
+            OrderTestBuilder::new(kind)
+                .instrument_id(instrument_id)
+                .client_order_id(client_order_id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("0.003"))
+                .price(Price::from(if source == "touched" {
+                    "1887.00"
+                } else {
+                    "1886.00"
+                }))
+                .trigger_price(Price::from("1887.00"))
+                .trigger_type(TriggerType::MarkPrice)
+                .build()
+        };
+        let submitted = OrderSubmittedSpec::builder()
+            .trader_id(order.trader_id())
+            .strategy_id(order.strategy_id())
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .account_id(account_id)
+            .ts_event(UnixNanos::from(if source == "later-submission" {
+                1_786_550_401_000_000_000_u64
+            } else {
+                1_622_559_930_237_500_000_u64
+            }))
+            .build();
+        order.apply(OrderEventAny::Submitted(submitted)).unwrap();
+
+        if !matches!(
+            source,
+            "regular" | "submitted" | "later-submission" | "touched"
+        ) {
+            let id = VenueOrderId::from(match source {
+                "triggered" => MARGIN_SPOT_CHILD_VENUE_ORDER_ID,
+                "different-parent" => "different-parent",
+                _ => MARGIN_SPOT_PARENT_VENUE_ORDER_ID,
+            });
+
+            if source != "cancel-first" {
+                order
+                    .apply(TestOrderEventStubs::accepted(&order, account_id, id))
+                    .unwrap();
+            }
+
+            if source == "triggered" {
+                let triggered = OrderTriggeredSpec::builder()
+                    .trader_id(order.trader_id())
+                    .strategy_id(order.strategy_id())
+                    .instrument_id(instrument_id)
+                    .client_order_id(client_order_id)
+                    .venue_order_id(id)
+                    .account_id(account_id)
+                    .build();
+                order.apply(OrderEventAny::Triggered(triggered)).unwrap();
+            } else if matches!(source, "canceled" | "purged" | "cancel-first") {
+                order
+                    .apply(TestOrderEventStubs::canceled(&order, account_id, Some(id)))
+                    .unwrap();
+            }
+        }
+
+        cache
+            .borrow_mut()
+            .add_order(order, None, Some(*OKX_CLIENT_ID), false)
+            .unwrap();
+
+        if source == "purged" {
+            cache
+                .borrow_mut()
+                .purge_order(client_order_id, false)
+                .unwrap();
+            assert!(cache.borrow().order_ref(&client_order_id).is_none());
+        }
+    }
+
+    let cmd = GenerateOrderStatusReports::new(
+        UUID4::new(),
+        UnixNanos::default(),
+        true,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let reports = if worker {
+        let task = client.generate_order_status_reports_task(&cmd).unwrap();
+        task.collection.await;
+        (task.finish)()
+    } else {
+        client.generate_order_status_reports(&cmd).await
+    };
+    let events = drain_events(&mut rx);
+
+    if source == "conflict" {
+        assert!(
+            reports
+                .unwrap_err()
+                .to_string()
+                .contains("Historical OKX child")
+        );
+        assert!(events.is_empty());
+        return;
+    }
+
+    assert!(reports.unwrap().is_empty());
+    assert_eq!(
+        events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::Report(CommonExecutionReport::OrderFillConflict(_))
+        )),
+        source == "owned-conflict"
+    );
+
+    if expect_evidence {
+        assert!(events.iter().any(|event| matches!(
+            event, ExecutionEvent::Report(CommonExecutionReport::OrderFeeEvidence(fee))
+                if fee.client_order_id == Some(client_order_id)
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event, ExecutionEvent::Report(CommonExecutionReport::IncompleteFill(fill))
+                if fill.client_order_id == Some(client_order_id)
+                    && fill.order_snapshot.as_ref().is_some_and(|r| r.order_status == OrderStatus::Filled)
+        )));
+    } else {
+        assert!(events.is_empty());
+    }
+}
+
+#[rstest]
 #[case::filled("filled", None)]
 #[case::canceled("canceled", None)]
 #[case::live("live", Some(OrderStatus::Triggered))]
@@ -4688,6 +4892,7 @@ async fn test_generate_open_order_reports_recovers_triggered_child(
     #[case] expected_status: Option<OrderStatus>,
     #[values(Some("ETH-USDT.OKX"), None)] instrument_id: Option<&str>,
     #[values(false, true)] child_in_pending: bool,
+    #[values(false, true)] worker: bool,
 ) {
     let mut response = load_test_data("ws_orders_algo_child_filled_empty_cl_ord_id.json");
     response["code"] = json!("0");
@@ -4723,13 +4928,14 @@ async fn test_generate_open_order_reports_recovers_triggered_child(
 
     let addr = start_exec_report_test_server(Arc::clone(&state)).await;
 
-    let (mut client, _rx, _cache) =
+    let (mut client, mut rx, _cache) =
         create_test_execution_client_configured(&format!("http://{addr}"), |config| {
             config.instrument_types = vec![OKXInstrumentType::Margin];
             config.margin_mode = Some(OKXMarginMode::Cross);
             config.use_spot_margin = true;
         });
 
+    client.start().unwrap();
     client.on_instrument(make_margin_spot_report_instrument());
 
     let cmd = GenerateOrderStatusReports::new(
@@ -4743,7 +4949,33 @@ async fn test_generate_open_order_reports_recovers_triggered_child(
         None,
     );
 
-    let reports = client.generate_order_status_reports(&cmd).await.unwrap();
+    let reports = if worker {
+        let task = client.generate_order_status_reports_task(&cmd).unwrap();
+        nautilus_common::live::get_runtime()
+            .spawn(task.collection)
+            .await
+            .unwrap();
+        (task.finish)().unwrap()
+    } else {
+        client.generate_order_status_reports(&cmd).await.unwrap()
+    };
+
+    let events = drain_events(&mut rx);
+
+    if expected_status.is_none() && !child_in_pending {
+        assert!(
+            events.is_empty(),
+            "Terminal history leaked into open-order recovery"
+        );
+    } else if matches!(child_state, "filled" | "partially_filled") {
+        let status = expected_status.unwrap_or(OrderStatus::Filled);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ExecutionEvent::Report(CommonExecutionReport::IncompleteFill(fill))
+                if fill.order_snapshot.as_ref().is_some_and(|snapshot| snapshot.order_status == status)
+        )));
+    }
+
     let detail_queries = state.regular_order_detail_queries.lock().await;
     assert_eq!(
         detail_queries.as_slice(),

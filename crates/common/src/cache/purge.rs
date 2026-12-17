@@ -538,6 +538,51 @@ impl Cache {
         });
     }
 
+    /// Iterates scoped venue aliases that can identify late runtime reports.
+    ///
+    /// Includes terminal event IDs and recently purged aliases without restoring
+    /// orders. An alias is evidence of a possible match only. The runtime report
+    /// resolver still validates ownership and handles ambiguous IDs.
+    pub fn iter_runtime_venue_order_ids(
+        &self,
+        account_id: AccountId,
+        instrument_id: Option<InstrumentId>,
+    ) -> impl Iterator<Item = (InstrumentId, VenueOrderId)> + '_ {
+        let in_scope = move |id| instrument_id.is_none_or(|instrument| instrument == id);
+        let indexed = self
+            .index
+            .venue_order_ids
+            .iter()
+            .filter_map(move |(venue, client)| {
+                let order = self.order_ref(client)?;
+                let id = order.instrument_id();
+                (in_scope(id) && report_order_account_id(&order) == Some(account_id))
+                    .then_some((id, *venue))
+            });
+        let terminal = self.index.orders_closed.iter().filter_map(move |client| {
+            let order = self.order_ref(client)?;
+            let id = order.instrument_id();
+
+            if order.venue_order_id().is_some()
+                || !in_scope(id)
+                || report_order_account_id(&order) != Some(account_id)
+            {
+                return None;
+            }
+
+            terminal_venue_order_id(&order).map(|venue| (id, venue))
+        });
+        let retained =
+            self.orders_purged
+                .venue_ids
+                .keys()
+                .filter_map(move |&(account, id, venue)| {
+                    (account == account_id && in_scope(id)).then_some((id, venue))
+                });
+
+        indexed.chain(terminal).chain(retained)
+    }
+
     /// Resolves the order for a runtime report, restoring a recently purged order if needed.
     ///
     /// Uses the report's instrument and account to disambiguate venue IDs. Defers ambiguous
@@ -1478,7 +1523,26 @@ mod tests {
         canceled_order.apply(canceled).unwrap();
         assert_eq!(canceled_order.venue_order_id(), None);
         cache.add_order(canceled_order, None, None, false).unwrap();
+        let aliases = |cache: &Cache| {
+            cache
+                .iter_runtime_venue_order_ids(account_id, Some(instrument_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(aliases(&cache), [(instrument_id, canceled_venue_id)]);
         cache.purge_order(canceled_id, false).unwrap();
+        assert_eq!(aliases(&cache), [(instrument_id, canceled_venue_id)]);
+        assert!(
+            cache
+                .iter_runtime_venue_order_ids(AccountId::from("OTHER-001"), None)
+                .next()
+                .is_none()
+        );
+        assert!(
+            cache
+                .iter_runtime_venue_order_ids(account_id, Some(InstrumentId::from("OTHER.SIM")))
+                .next()
+                .is_none()
+        );
 
         let mut unassigned = OrderTestBuilder::new(OrderType::Market)
             .instrument_id(instrument_id)
@@ -1620,7 +1684,14 @@ mod tests {
             3 * PURGED_ORDER_CAPACITY
         );
 
+        let aliases: AHashSet<_> = cache
+            .iter_runtime_venue_order_ids(account_id, None)
+            .collect();
+        assert_eq!(aliases.len(), 3 * PURGED_ORDER_CAPACITY);
+        assert!(aliases.contains(&(instrument_id, VenueOrderId::from("V-PURGE-INDEXED-1"))));
+
         for id in ["V-PURGE-0", "V-PURGE-REPLACED-0", "V-PURGE-INDEXED-0"] {
+            assert!(!aliases.contains(&(instrument_id, VenueOrderId::from(id))));
             let venue_order_id = VenueOrderId::from(id);
             assert!(
                 cache
